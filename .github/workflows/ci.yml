@@ -17,14 +17,14 @@ concurrency:
 
 jobs:
   worker:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-node.yml@c37ef9d113eefb3ed45429717cb7ca201192c3fc # v1.0.1
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-node.yml@3c5e72882cb0f65269df2903d38c891004f2cdd9 # v1.6.11
     with:
       node-version: "22"
       # Bundles the Worker without uploading anything (no Cloudflare credentials in CI).
       build-command: WRANGLER_SEND_METRICS=false npm run build
 
   scripts:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@c37ef9d113eefb3ed45429717cb7ca201192c3fc # v1.0.1
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@3c5e72882cb0f65269df2903d38c891004f2cdd9 # v1.6.11
     with:
       python-version: "3.12"
       # The management scripts are stdlib-only (plus the vendored secret resolver).
@@ -32,4 +32,4 @@ jobs:
       test-command: python -m unittest discover -s tests -p "*_test.py"
 
   security:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@493a7f5c322219e61245cf17f1fa34de2c35a22b # v1.6.6
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@3c5e72882cb0f65269df2903d38c891004f2cdd9 # v1.6.11
