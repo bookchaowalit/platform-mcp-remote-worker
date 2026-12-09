@@ -87,9 +87,9 @@ test('real SDK initializes, lists the five read-only tools plus the cell hub, an
     try {
       assert.equal(transport.sessionId, undefined);
       const result = await client.listTools();
-      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell'].sort());
+      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell', 'ask_ai_answer'].sort());
       for (const tool of result.tools) {
-        assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'call_cell');
+        assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'call_cell' && tool.name !== 'ask_ai_answer');
         assert.equal(tool.annotations?.destructiveHint, tool.name === 'call_cell');
       }
       const method = (result.tools.find(tool => tool.name === 'call_cell')?.inputSchema.properties as Record<string, { enum?: string[] }>).method;
@@ -608,4 +608,75 @@ test('CRM bases other than an origin or a gateway route are refused', async () =
     assert.equal(result.structuredContent?.status, 'not_configured', origin);
     assert.equal(calls, 0);
   }
+});
+
+// ---- ask_ai_answer (Central AI Gateway SPEC-006) ----------------------------------------------
+
+const searchConfig: Env = { ...env, AI_API_SEARCH_TOKEN: 'search-private-test-token' };
+const answerPayload = {
+  content: 'ทองคำแท่งขายออก 60,300 บาท',
+  citations: [{ title: 'สมาคมค้าทองคำ', url: 'https://www.goldtraders.or.th/' }, { title: 7, url: 'x' }],
+  searches: 1, model: 'gpt-test', estimated_cost_usd: 0.02, usage: { input_tokens: 1 },
+};
+
+test('ask_ai_answer without a search token, or in read-only mode, never calls the gateway', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const missing = await call('ask_ai_answer', env, never, { question: 'q' });
+  assert.equal(missing.isError, true);
+  assert.equal(missing.structuredContent?.status, 'not_configured');
+  const readonly = await call('ask_ai_answer', { ...searchConfig, MCP_READONLY: '1' }, never, { question: 'q' });
+  assert.equal(readonly.isError, true);
+  assert.equal(readonly.structuredContent?.status, 'read_only');
+});
+
+test('ask_ai_answer posts a fixed public body to /api/ai/answer and returns text with citations', async () => {
+  const observed: { url: string; auth: string | null; method?: string; redirect?: string; body: Record<string, unknown> }[] = [];
+  const upstream: typeof fetch = async (input, init) => {
+    observed.push({ url: String(input), auth: new Headers(init?.headers).get('authorization'), method: init?.method, redirect: init?.redirect, body: JSON.parse(String(init?.body)) });
+    return Response.json(answerPayload);
+  };
+  const result = await call('ask_ai_answer', searchConfig, upstream, { question: 'ราคาทองวันนี้', max_searches: 2, allowed_domains: ['goldtraders.or.th'] });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent, {
+    service: 'ai', status: 'ok', answer: answerPayload.content,
+    citations: [{ title: 'สมาคมค้าทองคำ', url: 'https://www.goldtraders.or.th/' }],
+    searches: 1, model: 'gpt-test', estimated_cost_usd: 0.02,
+  });
+  assert.equal(observed.length, 1);
+  const [seen] = observed;
+  assert.equal(seen.url, 'https://api.bookchaowalit.com/api/ai/answer');
+  assert.equal(seen.auth, `Bearer ${searchConfig.AI_API_SEARCH_TOKEN}`);
+  assert.equal(seen.method, 'POST');
+  assert.equal(seen.redirect, 'manual');
+  assert.equal(seen.body.privacy_class, 'public');
+  assert.equal(seen.body.route, 'mcp-hub-answer');
+  assert.deepEqual(seen.body.messages, [{ role: 'user', content: 'ราคาทองวันนี้' }]);
+  assert.deepEqual(seen.body.search, { max_searches: 2, allowed_domains: ['goldtraders.or.th'] });
+});
+
+test('ask_ai_answer refuses bad input before any request', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const args of [{}, { question: '' }, { question: 'x'.repeat(4001) }, { question: 'q', max_searches: 6 }, { question: 'q', context_size: 'huge' },
+    { question: 'q', allowed_domains: ['https://a.example'] }]) {
+    const result = await call('ask_ai_answer', searchConfig, never, args);
+    assert.equal(result.isError, true);
+  }
+});
+
+test('ask_ai_answer errors are fixed statuses without upstream text or the token', async () => {
+  const cases: [typeof fetch, string][] = [
+    [async () => Response.json({ error: 'private detail' }, { status: 403 }), 'http_error'],
+    [async () => new Response('private html', { headers: { 'Content-Type': 'text/html' } }), 'invalid_response'],
+    [async () => Response.json({ no_content: 'private' }), 'invalid_response'],
+    [async () => Response.json({ content: 'x'.repeat(512 * 1024) }), 'response_too_large'],
+    [unavailable, 'upstream_error'],
+  ];
+  for (const [upstream, expected] of cases) {
+    const result = await call('ask_ai_answer', searchConfig, upstream, { question: 'q' });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent?.status, expected);
+    assert.equal(JSON.stringify(result).includes('private'), false);
+  }
+  const echo = await call('ask_ai_answer', searchConfig, async () => Response.json({ content: `token ${searchConfig.AI_API_SEARCH_TOKEN}` }), { question: 'q' });
+  assert.equal(JSON.stringify(echo).includes(searchConfig.AI_API_SEARCH_TOKEN!), false);
 });
