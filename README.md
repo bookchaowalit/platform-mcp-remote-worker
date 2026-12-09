@@ -36,12 +36,29 @@ python3 verify.py --bridge
 | `list_cells` | รายชื่อ cell ใน tool hub, host และสถานะ token | metadata |
 | `describe_cell` | operation ย่อจาก `/openapi.json` ของ cell (cache 5 นาที) | GET สาธารณะ; ไม่ส่ง token |
 | `call_cell` | cell API ใต้ `/v1/` ของ cell ใน allowlist | GET/POST/PATCH/PUT ด้วย token `owner-mcp`; ไม่มี DELETE |
+| `ask_ai_answer` | Central AI Gateway: ค้นเว็บแล้วตอบพร้อมแหล่งอ้างอิง | POST `/api/ai/answer` ด้วย token `ai:search`; ใช้เงินต่อครั้ง |
 
 MCP เดิมใน `solo-empire/infra/mcp-server/` ยังเป็น local และมีเครื่องมือเพิ่มเติมที่พึ่ง
 SQLite, filesystem และ Python เครื่องมือเหล่านั้นไม่ได้กลายเป็น hosted โดย
 อัตโนมัติ การเพิ่ม upstream ต้องมี API ที่ deploy แล้วและผ่านการตรวจสิทธิ์ก่อน
-ไม่มี arbitrary HTTP proxy, remote shell, การส่งข้อความ หรือ AI generation
-ในปลายทาง remote รุ่นนี้ (`call_cell` เรียกได้เฉพาะ host ที่ fix ไว้ในโค้ด ดู Tool hub)
+ไม่มี arbitrary HTTP proxy, remote shell หรือการส่งข้อความในปลายทาง remote รุ่นนี้
+(`call_cell` เรียกได้เฉพาะ host ที่ fix ไว้ในโค้ด ดู Tool hub) AI generation มีทางเดียวคือ
+`ask_ai_answer` (อนุมัติโดยเจ้าของ 2026-12-09) ดูหัวข้อด้านล่าง
+
+### `ask_ai_answer` (ค้นเว็บแล้วตอบ)
+
+- เรียก `POST https://api.bookchaowalit.com/api/ai/answer` (Central AI Gateway SPEC-006) ด้วย secret
+  `AI_API_SEARCH_TOKEN` (scope `ai:search`; `manage.py deploy` ดึงจาก Infisical `/ai-gateway`
+  key `AI_GATEWAY_API_SEARCH_TOKEN`) ไม่มี secret ตอบ `not_configured` โดยไม่เรียก gateway
+- input: `question` (1-4000 ตัวอักษร), `max_searches` 1-5, `context_size` low/medium/high,
+  `allowed_domains` (hostname ล้วน ไม่เกิน 20) ส่วนอื่นของ body fix ในโค้ด: `privacy_class: public`,
+  route `mcp-hub-answer`, profile `balanced`, token_budget 4096, max_output_tokens 1500
+  คำถามจึงต้องเป็นข้อมูลสาธารณะเท่านั้น
+- คืน `answer`, `citations` (`title`, `url`), `searches`, `model`, `estimated_cost_usd`;
+  error เป็นสถานะคงที่ (`http_error` + `http_status`, `invalid_response`, `timeout`, ...) ไม่ส่งข้อความจาก gateway
+- deadline 90 วินาที, response ไม่เกิน 512 KiB, ไม่ตาม redirect, token ถูก redact
+- ใช้เงิน provider (ค่าค้นเว็บ $0.01 ต่อครั้งบวก token) จึง annotation `readOnlyHint: false` และ
+  `MCP_READONLY = "1"` ปิด tool นี้ (`read_only`)
 
 ## Tool hub
 

@@ -12,7 +12,7 @@ flowchart TB
     subgraph wk["Worker solo-empire-mcp-remote"]
       code["main = src/worker.ts, compatibility_date 2026-10-04, nodejs_compat"]
       vars["vars: AI_API_ORIGIN, AGENCY_CRM_ORIGIN, INCOME_CRM_ORIGIN, ALLOWED_ORIGINS empty, MCP_READONLY empty, IDENTITY_CLIENT_ID mcp-hub, CELLS, PUBLIC_ORIGIN via --var"]
-      sec["secrets: MCP_TOKEN_SHA256, AI_API_READ_TOKEN, AGENCY_CRM_TOKEN, INCOME_CRM_TOKEN, IDENTITY_CLIENT_PRIVATE_KEY_PEM, EMPIRE_OWNER_MCP_TOKEN, SENTRY_DSN"]
+      sec["secrets: MCP_TOKEN_SHA256, AI_API_READ_TOKEN, AI_API_SEARCH_TOKEN, AGENCY_CRM_TOKEN, INCOME_CRM_TOKEN, IDENTITY_CLIENT_PRIVATE_KEY_PEM, EMPIRE_OWNER_MCP_TOKEN, SENTRY_DSN"]
     end
     route["workers.dev route: https://solo-empire-mcp-remote.bookchaowalit.workers.dev"]
   end

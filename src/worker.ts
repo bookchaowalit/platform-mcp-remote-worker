@@ -12,6 +12,8 @@ export interface Env {
   AGENCY_CRM_ORIGIN?: string;
   INCOME_CRM_ORIGIN?: string;
   AI_API_READ_TOKEN?: string;
+  /** Gateway token with scope ai:search, for ask_ai_answer (POST /api/ai/answer). */
+  AI_API_SEARCH_TOKEN?: string;
   AGENCY_CRM_TOKEN?: string;
   INCOME_CRM_TOKEN?: string;
   CELLS?: string | Record<string, unknown>;
@@ -529,6 +531,74 @@ function registerCellTools(server: McpServer, env: Env, fetcher: Fetcher, secret
   }, async input => toolResult(await callCell(input, env, cells, fetcher, secrets)));
 }
 
+// ask_ai_answer: the gateway's web-grounded answer (SPEC-006 of platform-ai-gateway-api).
+// Body fields other than the question and search options are fixed here: the question is always
+// sent as public data, so it must never carry private material.
+const ANSWER_PATH = '/api/ai/answer';
+const ANSWER_TIMEOUT_MS = 90000;
+const ANSWER_HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const answerAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+type AnswerInput = { question: string; max_searches?: number; context_size?: 'low' | 'medium' | 'high'; allowed_domains?: string[] };
+
+async function askAiAnswer(input: AnswerInput, env: Env, fetcher: Fetcher, secrets: string[]): Promise<Result> {
+  const origin = httpsOrigin(env.AI_API_ORIGIN ?? 'https://api.bookchaowalit.com');
+  if (!origin || !env.AI_API_SEARCH_TOKEN) return { service: 'ai', status: 'not_configured' };
+  // It spends provider budget, so the read-only switch turns it off with the other writes.
+  if (readOnly(env)) return { service: 'ai', status: 'read_only' };
+  const search: Record<string, unknown> = {};
+  if (input.max_searches !== undefined) search.max_searches = input.max_searches;
+  if (input.context_size !== undefined) search.context_size = input.context_size;
+  if (input.allowed_domains !== undefined) search.allowed_domains = input.allowed_domains;
+  const body = JSON.stringify({
+    route: 'mcp-hub-answer', prompt_version: 'mcp-hub-answer-v1', profile: 'balanced', privacy_class: 'public',
+    token_budget: 4096, max_output_tokens: 1500,
+    messages: [{ role: 'user', content: input.question }],
+    ...(Object.keys(search).length ? { search } : {}),
+  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ANSWER_TIMEOUT_MS);
+  try {
+    const response = await fetcher(new URL(origin + ANSWER_PATH), {
+      method: 'POST', redirect: 'manual', signal: controller.signal, body,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${env.AI_API_SEARCH_TOKEN}`, 'X-Empire-Channel': CELL_CHANNEL },
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { service: 'ai', status: 'http_error', http_status: response.status };
+    }
+    if (!contentIsJson(response)) {
+      await response.body?.cancel();
+      return { service: 'ai', status: 'invalid_response' };
+    }
+    const data = redact(JSON.parse(await boundedText(response.body, OUTPUT_LIMIT)), secrets);
+    if (!isObject(data) || typeof data.content !== 'string') return { service: 'ai', status: 'invalid_response' };
+    const citations = Array.isArray(data.citations)
+      ? data.citations.filter((c): c is JsonObject => isObject(c) && typeof c.url === 'string' && typeof c.title === 'string').map(c => ({ title: c.title, url: c.url }))
+      : [];
+    return {
+      service: 'ai', status: 'ok', answer: data.content, citations,
+      searches: typeof data.searches === 'number' ? data.searches : null,
+      model: typeof data.model === 'string' ? data.model : null,
+      estimated_cost_usd: typeof data.estimated_cost_usd === 'number' ? data.estimated_cost_usd : null,
+    };
+  } catch (error) {
+    return { service: 'ai', status: error instanceof BodyLimitError ? 'response_too_large' : controller.signal.aborted ? 'timeout' : 'upstream_error' };
+  } finally { clearTimeout(timeout); }
+}
+
+function registerAnswerTool(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[]): void {
+  server.registerTool('ask_ai_answer', {
+    description: 'ถามคำถามที่ต้องใช้ข้อมูลสดจากเว็บ (ราคา ข่าว เหตุการณ์ล่าสุด เอกสารรุ่นใหม่) ผ่าน Central AI Gateway: ค้นเว็บแล้วตอบ (ภาษาไทยเป็นค่าเริ่ม) พร้อมแหล่งอ้างอิง ใช้เงินครั้งละไม่กี่เซนต์ ส่งได้เฉพาะคำถามที่เป็นข้อมูลสาธารณะ ห้ามใส่ข้อมูลส่วนตัว',
+    inputSchema: {
+      question: z.string().trim().min(1).max(4000).describe('คำถาม (ข้อมูลสาธารณะเท่านั้น)'),
+      max_searches: z.number().int().min(1).max(5).optional().describe('ค้นเว็บได้สูงสุดกี่ครั้ง (ค่าเริ่ม 3)'),
+      context_size: z.enum(['low', 'medium', 'high']).optional().describe('ปริมาณเนื้อหาจากผลค้นที่ให้โมเดลอ่าน (ค่าเริ่ม medium)'),
+      allowed_domains: z.array(z.string().regex(ANSWER_HOSTNAME)).max(20).optional().describe('ค้นเฉพาะโดเมนเหล่านี้ เช่น ["goldtraders.or.th"]'),
+    },
+    annotations: answerAnnotations,
+  }, async input => toolResult(await askAiAnswer(input, env, fetcher, secrets)));
+}
+
 const errorStatuses = new Set(['not_configured', 'http_error', 'invalid_response', 'response_too_large', 'timeout', 'upstream_error',
   'unknown_cell', 'method_not_allowed', 'read_only', 'invalid_path', 'invalid_request', 'body_too_large', 'token_error']);
 function toolResult(result: Result) {
@@ -539,7 +609,7 @@ function toolResult(result: Result) {
 function serverFor(env: Env, fetcher: Fetcher): McpServer {
   const server = new McpServer({ name: 'solo-empire-mcp-remote', version: '1.0.0' });
   const configured = services(env);
-  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
+  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
   server.registerTool('list_remote_services', {
     description: 'แสดงบริการ API ที่ตั้งค่าไว้ โดยไม่เปิดเผย token; การตั้งค่าไม่ยืนยันว่าบริการออนไลน์', inputSchema: {}, annotations,
   }, async () => toolResult({ services: configured.map(service => ({ id: service.id, origin: service.origin, origin_configured: Boolean(service.origin), read_token_configured: Boolean(service.token), availability: 'not_checked' })) }));
@@ -551,6 +621,7 @@ function serverFor(env: Env, fetcher: Fetcher): McpServer {
     description: `อ่านข้อมูลจากบริการ ${service.id} ผ่าน API ที่อนุญาต`, inputSchema: {}, annotations,
   }, async () => toolResult(await upstream(service, true, fetcher, secrets)));
   registerCellTools(server, env, fetcher, secrets);
+  registerAnswerTool(server, env, fetcher, secrets);
   return server;
 }
 

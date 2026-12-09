@@ -189,6 +189,8 @@ def worker_secrets() -> dict[str, str]:
     values = {"MCP_TOKEN_SHA256": hashlib.sha256((token or "").encode()).hexdigest()}
     for binding, key, path in (
         ("AI_API_READ_TOKEN", "AI_GATEWAY_API_READ_TOKEN", "/ai-gateway"),
+        # Gateway token with scope ai:search for the ask_ai_answer tool (SPEC-006 web answers).
+        ("AI_API_SEARCH_TOKEN", "AI_GATEWAY_API_SEARCH_TOKEN", "/ai-gateway"),
         # Identity service client mcp-hub: signs the client_credentials assertion for platform-* cells.
         (
             "IDENTITY_CLIENT_PRIVATE_KEY_PEM",
