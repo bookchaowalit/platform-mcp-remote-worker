@@ -211,14 +211,19 @@ async function platformToken(cell: { audience: string; scopes: readonly string[]
   let client = platformClients.get(id);
   if (!client) {
     client = new ServiceTokenClient({ identityUrl: IDENTITY_ORIGIN, clientId, privateKey: key, refreshMarginSec: TOKEN_REFRESH_MARGIN_SECONDS, requireExpiresIn: true,
-      timeoutMs: UPSTREAM_TIMEOUT_MS, fetch: (input, init) => fetcher(input, init) });
+      timeoutMs: UPSTREAM_TIMEOUT_MS });
     platformClients.set(id, client);
   }
   try {
-    return await client.token({ audience: cell.audience, scopes: cell.scopes, signal });
+    // This request's fetcher, not the one of the request that made the client.
+    return await client.token({ audience: cell.audience, scopes: cell.scopes, signal, fetch: (input, init) => fetcher(input, init) });
   } catch (error) {
     // Refused or malformed answers keep the old token_error status; timeouts and network failures go to failure().
-    if (error instanceof IdentityError && (error.kind === 'http' || error.kind === 'bad_response')) throw new TokenError(String(error.status));
+    if (error instanceof IdentityError) {
+      if (error.reason === 'too_large') throw new BodyLimitError();
+      if (error.reason === 'redirect') throw new TokenError(String(error.httpStatus ?? 0));
+      if (error.kind === 'http' || error.kind === 'bad_response') throw new TokenError(String(error.status));
+    }
     throw error;
   }
 }

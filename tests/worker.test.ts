@@ -558,7 +558,6 @@ test('identity refusals and malformed token replies stop before the service and 
     () => new Response('not json', { headers: { 'Content-Type': 'text/plain' } }),
     () => Response.json({ access_token: platformToken, token_type: 'Bearer' }),
     () => new Response(JSON.stringify({ access_token: platformToken, expires_in: 600 }), { headers: { 'Content-Type': 'text/plain' } }),
-    () => Response.json({ access_token: platformToken, expires_in: 600, padding: 'x'.repeat(20 * 1024) }),
   ]) {
     resetPlatformTokens();
     const { seen, upstream } = platformRecorder(reply);
@@ -585,6 +584,28 @@ test('a PKCS#1 key works too; a network failure reaching identity is an upstream
   const down = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
     platformRecorder(() => { throw new TypeError('network down'); }).upstream);
   assert.equal(down.structuredContent?.status, 'upstream_error');
+});
+
+test('identity redirects are token_error with the 3xx status; an oversized token reply is response_too_large', async () => {
+  resetPlatformTokens();
+  const moved = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => new Response(null, { status: 302, headers: { Location: 'https://elsewhere.test/' } })).upstream);
+  assert.equal(moved.structuredContent?.status, 'token_error');
+  assert.equal(moved.structuredContent?.http_status, 302);
+  resetPlatformTokens();
+  const big = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => Response.json({ access_token: platformToken, expires_in: 600, padding: 'x'.repeat(20 * 1024) })).upstream);
+  assert.equal(big.structuredContent?.status, 'response_too_large');
+});
+
+test('each request uses its own fetcher, also for a cached client', async () => {
+  resetPlatformTokens();
+  const first = platformRecorder();
+  await invoke({ cell: 'platform-commerce', method: 'GET', path: '/v1/orders' }, platformHub, first.upstream);
+  const second = platformRecorder();
+  await invoke({ cell: 'platform-media', method: 'GET', path: '/v1/files' }, platformHub, second.upstream);
+  assert.equal(second.seen.filter(sent => sent.url === `${IDENTITY_ORIGIN}/v1/token`).length, 1);
+  assert.equal(first.seen.filter(sent => sent.url === `${IDENTITY_ORIGIN}/v1/token`).length, 1);
 });
 
 test('own cells keep the owner-mcp token and never ask identity', async () => {
