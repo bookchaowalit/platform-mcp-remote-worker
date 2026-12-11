@@ -11,7 +11,7 @@
     "build": "wrangler deploy --dry-run"
   },
   "dependencies": {
-    "@empire/platform-sdk": "github:bookchaowalit-backend/platform-sdk-ts#59afa43458f341d68506641ed41948cbc92dc795",
+    "@empire/platform-sdk": "github:bookchaowalit-backend/platform-sdk-ts#87ecff1b1ae6029d237816eca6cac2f7da063e58",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@sentry/cloudflare": "11.6.0",
     "zod": "4.6.6"

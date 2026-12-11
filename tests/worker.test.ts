@@ -556,6 +556,9 @@ test('identity refusals and malformed token replies stop before the service and 
     () => Response.json({ error: 'invalid_client', error_description: 'private detail' }, { status: 401 }),
     () => Response.json({ token_type: 'Bearer' }),
     () => new Response('not json', { headers: { 'Content-Type': 'text/plain' } }),
+    () => Response.json({ access_token: platformToken, token_type: 'Bearer' }),
+    () => new Response(JSON.stringify({ access_token: platformToken, expires_in: 600 }), { headers: { 'Content-Type': 'text/plain' } }),
+    () => Response.json({ access_token: platformToken, expires_in: 600, padding: 'x'.repeat(20 * 1024) }),
   ]) {
     resetPlatformTokens();
     const { seen, upstream } = platformRecorder(reply);

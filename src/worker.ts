@@ -210,7 +210,7 @@ async function platformToken(cell: { audience: string; scopes: readonly string[]
   const id = `${clientId}|${pem}`;
   let client = platformClients.get(id);
   if (!client) {
-    client = new ServiceTokenClient({ identityUrl: IDENTITY_ORIGIN, clientId, privateKey: key, refreshMarginSec: TOKEN_REFRESH_MARGIN_SECONDS,
+    client = new ServiceTokenClient({ identityUrl: IDENTITY_ORIGIN, clientId, privateKey: key, refreshMarginSec: TOKEN_REFRESH_MARGIN_SECONDS, requireExpiresIn: true,
       timeoutMs: UPSTREAM_TIMEOUT_MS, fetch: (input, init) => fetcher(input, init) });
     platformClients.set(id, client);
   }
