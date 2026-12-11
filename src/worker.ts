@@ -539,12 +539,30 @@ const ANSWER_TIMEOUT_MS = 90000;
 const ANSWER_HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const answerAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 type AnswerInput = { question: string; max_searches?: number; context_size?: 'low' | 'medium' | 'high'; allowed_domains?: string[] };
+// A web question is short. The cap also limits how much text one call could carry out.
+const ANSWER_MAX_CHARS = 1000;
+// Text that looks like a person's or a record's details rather than a public web question:
+// e-mail addresses, phone and ID numbers (9+ digits, spaces/dashes allowed), UUIDs and long
+// hex/cuid record ids. The question goes out as public data, so such text is refused, not sent.
+const PRIVATE_LOOKING: [string, RegExp][] = [
+  ['email', /[^\s@<>()]+@[^\s@<>()]+\.[A-Za-z]{2,}/],
+  ['number', /(?:\+?\d[\s-]?){9,}/],
+  ['record_id', /\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,}|c[a-z0-9]{24,})\b/i],
+];
+export function privateLookingParts(question: string): string[] {
+  return PRIVATE_LOOKING.filter(([, pattern]) => pattern.test(question)).map(([name]) => name);
+}
 
-async function askAiAnswer(input: AnswerInput, env: Env, fetcher: Fetcher, secrets: string[]): Promise<Result> {
+async function askAiAnswer(input: AnswerInput, env: Env, fetcher: Fetcher, secrets: string[], alone: boolean): Promise<Result> {
   const origin = httpsOrigin(env.AI_API_ORIGIN ?? 'https://api.bookchaowalit.com');
   if (!origin || !env.AI_API_SEARCH_TOKEN) return { service: 'ai', status: 'not_configured' };
   // It spends provider budget, so the read-only switch turns it off with the other writes.
   if (readOnly(env)) return { service: 'ai', status: 'read_only' };
+  // Not in a JSON-RPC batch: a batch could read CRM data and send it out in the same request,
+  // and could fan one request out into many paid searches.
+  if (!alone) return { service: 'ai', status: 'batch_not_allowed' };
+  const flagged = privateLookingParts(input.question);
+  if (flagged.length) return { service: 'ai', status: 'private_data_suspected', found: flagged };
   const search: Record<string, unknown> = {};
   if (input.max_searches !== undefined) search.max_searches = input.max_searches;
   if (input.context_size !== undefined) search.context_size = input.context_size;
@@ -586,27 +604,28 @@ async function askAiAnswer(input: AnswerInput, env: Env, fetcher: Fetcher, secre
   } finally { clearTimeout(timeout); }
 }
 
-function registerAnswerTool(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[]): void {
+function registerAnswerTool(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[], alone: boolean): void {
   server.registerTool('ask_ai_answer', {
-    description: 'ถามคำถามที่ต้องใช้ข้อมูลสดจากเว็บ (ราคา ข่าว เหตุการณ์ล่าสุด เอกสารรุ่นใหม่) ผ่าน Central AI Gateway: ค้นเว็บแล้วตอบ (ภาษาไทยเป็นค่าเริ่ม) พร้อมแหล่งอ้างอิง ใช้เงินครั้งละไม่กี่เซนต์ ส่งได้เฉพาะคำถามที่เป็นข้อมูลสาธารณะ ห้ามใส่ข้อมูลส่วนตัว',
+    description: 'ถามคำถามที่ต้องใช้ข้อมูลสดจากเว็บ (ราคา ข่าว เหตุการณ์ล่าสุด เอกสารรุ่นใหม่) ผ่าน Central AI Gateway: ค้นเว็บแล้วตอบ (ภาษาไทยเป็นค่าเริ่ม) พร้อมแหล่งอ้างอิง ใช้เงินครั้งละไม่กี่เซนต์ ส่งได้เฉพาะคำถามที่เป็นข้อมูลสาธารณะ ห้ามใส่ข้อมูลส่วนตัวหรือข้อมูลจาก CRM/cell (อีเมล เบอร์โทร เลขบัตร รหัสรายการ ถูกปฏิเสธ) และเรียกใน batch ไม่ได้',
     inputSchema: {
-      question: z.string().trim().min(1).max(4000).describe('คำถาม (ข้อมูลสาธารณะเท่านั้น)'),
+      question: z.string().trim().min(1).max(ANSWER_MAX_CHARS).describe('คำถาม (ข้อมูลสาธารณะเท่านั้น, ไม่เกิน 1000 ตัวอักษร)'),
       max_searches: z.number().int().min(1).max(5).optional().describe('ค้นเว็บได้สูงสุดกี่ครั้ง (ค่าเริ่ม 3)'),
       context_size: z.enum(['low', 'medium', 'high']).optional().describe('ปริมาณเนื้อหาจากผลค้นที่ให้โมเดลอ่าน (ค่าเริ่ม medium)'),
       allowed_domains: z.array(z.string().regex(ANSWER_HOSTNAME)).max(20).optional().describe('ค้นเฉพาะโดเมนเหล่านี้ เช่น ["goldtraders.or.th"]'),
     },
     annotations: answerAnnotations,
-  }, async input => toolResult(await askAiAnswer(input, env, fetcher, secrets)));
+  }, async input => toolResult(await askAiAnswer(input, env, fetcher, secrets, alone)));
 }
 
 const errorStatuses = new Set(['not_configured', 'http_error', 'invalid_response', 'response_too_large', 'timeout', 'upstream_error',
-  'unknown_cell', 'method_not_allowed', 'read_only', 'invalid_path', 'invalid_request', 'body_too_large', 'token_error']);
+  'unknown_cell', 'method_not_allowed', 'read_only', 'invalid_path', 'invalid_request', 'body_too_large', 'token_error',
+  'batch_not_allowed', 'private_data_suspected']);
 function toolResult(result: Result) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result,
     ...(errorStatuses.has(String(result.status)) ? { isError: true } : {}) };
 }
 
-function serverFor(env: Env, fetcher: Fetcher): McpServer {
+function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
   const server = new McpServer({ name: 'solo-empire-mcp-remote', version: '1.0.0' });
   const configured = services(env);
   const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
@@ -621,7 +640,7 @@ function serverFor(env: Env, fetcher: Fetcher): McpServer {
     description: `อ่านข้อมูลจากบริการ ${service.id} ผ่าน API ที่อนุญาต`, inputSchema: {}, annotations,
   }, async () => toolResult(await upstream(service, true, fetcher, secrets)));
   registerCellTools(server, env, fetcher, secrets);
-  registerAnswerTool(server, env, fetcher, secrets);
+  registerAnswerTool(server, env, fetcher, secrets, alone);
   return server;
 }
 
@@ -660,7 +679,7 @@ export async function handleRequest(request: Request, env: Env, fetcher: Fetcher
   let parsedBody: unknown;
   try { parsedBody = JSON.parse(await boundedText(request.body, INPUT_LIMIT)); }
   catch (error) { return jsonError(error instanceof BodyLimitError ? 413 : 400, error instanceof BodyLimitError ? 'body_too_large' : 'invalid_json'); }
-  const server = serverFor(env, fetcher);
+  const server = serverFor(env, fetcher, !(Array.isArray(parsedBody) && parsedBody.length > 1));
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try {
     await server.connect(transport);

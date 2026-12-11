@@ -656,7 +656,7 @@ test('ask_ai_answer posts a fixed public body to /api/ai/answer and returns text
 
 test('ask_ai_answer refuses bad input before any request', async () => {
   const never: typeof fetch = async () => assert.fail('must not fetch');
-  for (const args of [{}, { question: '' }, { question: 'x'.repeat(4001) }, { question: 'q', max_searches: 6 }, { question: 'q', context_size: 'huge' },
+  for (const args of [{}, { question: '' }, { question: 'x'.repeat(1001) }, { question: 'q', max_searches: 6 }, { question: 'q', context_size: 'huge' },
     { question: 'q', allowed_domains: ['https://a.example'] }]) {
     const result = await call('ask_ai_answer', searchConfig, never, args);
     assert.equal(result.isError, true);
@@ -679,4 +679,31 @@ test('ask_ai_answer errors are fixed statuses without upstream text or the token
   }
   const echo = await call('ask_ai_answer', searchConfig, async () => Response.json({ content: `token ${searchConfig.AI_API_SEARCH_TOKEN}` }), { question: 'q' });
   assert.equal(JSON.stringify(echo).includes(searchConfig.AI_API_SEARCH_TOKEN!), false);
+});
+
+// 2026-12-09 audit: the question goes out as public data, so text that looks like CRM or personal
+// data is refused before any request, and the tool cannot ride in a batch next to a CRM read.
+test('ask_ai_answer refuses questions that look like private data', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const question of ['ส่งราคาให้ somchai@example.co.th ด้วย', 'โทร 081-234-5678 ได้ไหม', 'เลขบัตร 1-2345-67890-12-3',
+    'deal c0123456789abcdef0123456789abcdef status', 'record 123e4567-e89b-12d3-a456-426614174000']) {
+    const result = await call('ask_ai_answer', searchConfig, never, { question });
+    assert.equal(result.isError, true, question);
+    assert.equal(result.structuredContent?.status, 'private_data_suspected', question);
+    assert.equal(JSON.stringify(result).includes('somchai'), false);
+  }
+  const ok: typeof fetch = async () => Response.json(answerPayload);
+  const fine = await call('ask_ai_answer', searchConfig, ok, { question: 'ราคาทองวันที่ 2026-12-09 เท่าไร 60,300 บาท' });
+  assert.equal(fine.structuredContent?.status, 'ok');
+});
+
+test('ask_ai_answer in a JSON-RPC batch never calls the gateway', async () => {
+  let fetched = 0;
+  const upstream: typeof fetch = async () => { fetched++; return Response.json(answerPayload); };
+  const ask = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'ask_ai_answer', arguments: { question: 'ราคาทองวันนี้' } } });
+  const response = await handleRequest(request([ask(1), ask(2)]), searchConfig, upstream);
+  const replies = await response.json() as { id: number; result: ToolOutput }[];
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.equal(reply.result.structuredContent?.status, 'batch_not_allowed');
+  assert.equal(fetched, 0);
 });

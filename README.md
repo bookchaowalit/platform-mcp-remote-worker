@@ -50,10 +50,16 @@ SQLite, filesystem และ Python เครื่องมือเหล่�
 - เรียก `POST https://api.bookchaowalit.com/api/ai/answer` (Central AI Gateway SPEC-006) ด้วย secret
   `AI_API_SEARCH_TOKEN` (scope `ai:search`; `manage.py deploy` ดึงจาก Infisical `/ai-gateway`
   key `AI_GATEWAY_API_SEARCH_TOKEN`) ไม่มี secret ตอบ `not_configured` โดยไม่เรียก gateway
-- input: `question` (1-4000 ตัวอักษร), `max_searches` 1-5, `context_size` low/medium/high,
+- input: `question` (1-1000 ตัวอักษร), `max_searches` 1-5, `context_size` low/medium/high,
   `allowed_domains` (hostname ล้วน ไม่เกิน 20) ส่วนอื่นของ body fix ในโค้ด: `privacy_class: public`,
   route `mcp-hub-answer`, profile `balanced`, token_budget 4096, max_output_tokens 1500
   คำถามจึงต้องเป็นข้อมูลสาธารณะเท่านั้น
+- กันข้อมูลส่วนตัวหลุด (audit 2026-12-09): คำถามที่มีอีเมล เลข 9 หลักขึ้นไป (เบอร์โทร เลขบัตร),
+  UUID หรือรหัสรายการแบบ hex/cuid ถูกปฏิเสธเป็น `private_data_suspected` โดยไม่เรียก gateway และ
+  เรียกใน JSON-RPC batch ไม่ได้ (`batch_not_allowed`) จึงอ่าน CRM แล้วส่งออกในคำขอเดียวกันไม่ได้
+  ที่ยังเหลือ: agent ยังเรียบเรียงข้อเท็จจริงจาก CRM (ชื่อ มูลค่าดีล) เป็นคำถามในคำขอถัดไปได้ การกันเต็มรูปแบบ
+  ต้องให้เจ้าของอนุมัติคำถามก่อนส่ง (endpoint นี้ไม่มี session จึงถามผ่าน elicitation ไม่ได้) หรือแยก tool
+  ค้นเว็บไว้ใน connector ที่อ่าน CRM ไม่ได้
 - คืน `answer`, `citations` (`title`, `url`), `searches`, `model`, `estimated_cost_usd`;
   error เป็นสถานะคงที่ (`http_error` + `http_status`, `invalid_response`, `timeout`, ...) ไม่ส่งข้อความจาก gateway
 - deadline 90 วินาที, response ไม่เกิน 512 KiB, ไม่ตาม redirect, token ถูก redact
