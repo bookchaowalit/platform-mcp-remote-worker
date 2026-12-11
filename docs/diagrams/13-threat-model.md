@@ -52,7 +52,7 @@ flowchart LR
 | `call_cell` | T: unwanted writes | No DELETE; `MCP_READONLY`; payment read-only scopes; `destructiveHint: true` | Writes allowed by default (PRODUCT.md risk) |
 | `call_cell` / `describe_cell` | I: secret leakage in output | `redact` keys and values, `scrub` before clipping, `dropSecretPrefix`, fetch errors not forwarded | — |
 | Worker secrets | I: leaked via deploy logs | `fixed_command` hides stdout/stderr; secrets via stdin; client token stored only as hash | — |
-| Platform token | E: excess scope | Owner scopes only; no `jobs:work`, `quotas:*`, `audit:write`; assertion lifetime 60 s, `jti` | Key is long-lived PKCS#8 secret; rotation of `mcp-hub` key not described in repo |
+| Platform token | E: excess scope | Owner scopes only; no `jobs:work`, `quotas:*`, `audit:write`; assertion lifetime 60 s, `jti` | Key is long-lived RSA secret (PKCS#8 or PKCS#1); rotation of `mcp-hub` key not described in repo |
 | owner-mcp token | S: stale or stolen | Rotated weekly by hosted job; cells decide authz; channel header `mcp` | Rotation lives outside this repo |
 | Sentry | I: PII / tokens in events | `scrubEvent` deletes request, extra, user, breadcrumbs; redacts bearer and key=value; no tracing | — |
 | Codex bridge | I: token on disk | `launch.py` resolves at start; `bridge.mjs` deletes env var after connect; config holds no value | Token lives in process memory of the bridge |

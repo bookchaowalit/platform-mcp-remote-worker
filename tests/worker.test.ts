@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, createVerify, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPrivateKey, createVerify, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -569,6 +569,19 @@ test('identity refusals and malformed token replies stop before the service and 
   const bad = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' },
     { ...platformHub, IDENTITY_CLIENT_PRIVATE_KEY_PEM: '-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----' }, platformRecorder().upstream);
   assert.equal(bad.structuredContent?.status, 'not_configured');
+});
+
+test('a PKCS#1 key works too; a network failure reaching identity is an upstream error, not token_error', async () => {
+  resetPlatformTokens();
+  const pkcs1 = createPrivateKey(platformKeyPem).export({ type: 'pkcs1', format: 'pem' }) as string;
+  const { seen, upstream } = platformRecorder();
+  const ok = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, { ...platformHub, IDENTITY_CLIENT_PRIVATE_KEY_PEM: pkcs1 }, upstream);
+  assert.equal(ok.structuredContent?.status, 'ok');
+  assert.equal(claimsOf(new URLSearchParams(seen[0].body).get('client_assertion')!).valid, true);
+  resetPlatformTokens();
+  const down = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => { throw new TypeError('network down'); }).upstream);
+  assert.equal(down.structuredContent?.status, 'upstream_error');
 });
 
 test('own cells keep the owner-mcp token and never ask identity', async () => {

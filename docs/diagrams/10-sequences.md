@@ -48,7 +48,7 @@ sequenceDiagram
   participant G as Edge gateway
   participant P as Platform service
   A->>H: cell platform-x, method, path
-  H->>H: IDENTITY_CLIENT_PRIVATE_KEY_PEM PKCS8 and IDENTITY_CLIENT_ID valid, else not_configured
+  H->>H: IDENTITY_CLIENT_PRIVATE_KEY_PEM (PKCS8 or PKCS1) and IDENTITY_CLIENT_ID valid, else not_configured
   alt cached token valid beyond 30 s margin
     H->>H: reuse token
   else
