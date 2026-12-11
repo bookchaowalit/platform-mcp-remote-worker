@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, createVerify, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPrivateKey, createVerify, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -556,6 +556,8 @@ test('identity refusals and malformed token replies stop before the service and 
     () => Response.json({ error: 'invalid_client', error_description: 'private detail' }, { status: 401 }),
     () => Response.json({ token_type: 'Bearer' }),
     () => new Response('not json', { headers: { 'Content-Type': 'text/plain' } }),
+    () => Response.json({ access_token: platformToken, token_type: 'Bearer' }),
+    () => new Response(JSON.stringify({ access_token: platformToken, expires_in: 600 }), { headers: { 'Content-Type': 'text/plain' } }),
   ]) {
     resetPlatformTokens();
     const { seen, upstream } = platformRecorder(reply);
@@ -569,6 +571,41 @@ test('identity refusals and malformed token replies stop before the service and 
   const bad = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' },
     { ...platformHub, IDENTITY_CLIENT_PRIVATE_KEY_PEM: '-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----' }, platformRecorder().upstream);
   assert.equal(bad.structuredContent?.status, 'not_configured');
+});
+
+test('a PKCS#1 key works too; a network failure reaching identity is an upstream error, not token_error', async () => {
+  resetPlatformTokens();
+  const pkcs1 = createPrivateKey(platformKeyPem).export({ type: 'pkcs1', format: 'pem' }) as string;
+  const { seen, upstream } = platformRecorder();
+  const ok = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, { ...platformHub, IDENTITY_CLIENT_PRIVATE_KEY_PEM: pkcs1 }, upstream);
+  assert.equal(ok.structuredContent?.status, 'ok');
+  assert.equal(claimsOf(new URLSearchParams(seen[0].body).get('client_assertion')!).valid, true);
+  resetPlatformTokens();
+  const down = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => { throw new TypeError('network down'); }).upstream);
+  assert.equal(down.structuredContent?.status, 'upstream_error');
+});
+
+test('identity redirects are token_error with the 3xx status; an oversized token reply is response_too_large', async () => {
+  resetPlatformTokens();
+  const moved = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => new Response(null, { status: 302, headers: { Location: 'https://elsewhere.test/' } })).upstream);
+  assert.equal(moved.structuredContent?.status, 'token_error');
+  assert.equal(moved.structuredContent?.http_status, 302);
+  resetPlatformTokens();
+  const big = await invoke({ cell: 'platform-data', method: 'GET', path: '/v1/documents' }, platformHub,
+    platformRecorder(() => Response.json({ access_token: platformToken, expires_in: 600, padding: 'x'.repeat(20 * 1024) })).upstream);
+  assert.equal(big.structuredContent?.status, 'response_too_large');
+});
+
+test('each request uses its own fetcher, also for a cached client', async () => {
+  resetPlatformTokens();
+  const first = platformRecorder();
+  await invoke({ cell: 'platform-commerce', method: 'GET', path: '/v1/orders' }, platformHub, first.upstream);
+  const second = platformRecorder();
+  await invoke({ cell: 'platform-media', method: 'GET', path: '/v1/files' }, platformHub, second.upstream);
+  assert.equal(second.seen.filter(sent => sent.url === `${IDENTITY_ORIGIN}/v1/token`).length, 1);
+  assert.equal(first.seen.filter(sent => sent.url === `${IDENTITY_ORIGIN}/v1/token`).length, 1);
 });
 
 test('own cells keep the owner-mcp token and never ask identity', async () => {

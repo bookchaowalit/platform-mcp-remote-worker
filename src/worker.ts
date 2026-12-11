@@ -3,6 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
+import { IdentityError, ServiceTokenClient, importRsaPrivateKey } from '@empire/platform-sdk';
 
 export interface Env {
   MCP_TOKEN_SHA256?: string;
@@ -190,43 +191,41 @@ export const PLATFORM_CELLS: Readonly<Record<string, { audience: string; scopes:
   'platform-security': { audience: 'security-api', scopes: ['audit:read', 'references:read', 'references:write'] },
   'platform-workflow': { audience: 'workflow-api', scopes: ['jobs:read', 'jobs:write'] },
 };
-const ASSERTION_LIFETIME_SECONDS = 60;
 // Refresh this long before expiry, so a token never runs out during a call.
 const TOKEN_REFRESH_MARGIN_SECONDS = 30;
-const platformTokens = new Map<string, { token: string; expires: number }>();
-export function resetPlatformTokens(): void { platformTokens.clear(); }
+// The assertion, token cache and exchange live in the shared SDK (ServiceTokenClient), one client
+// per client id and key. Identity's error body is never read or returned: only that the exchange
+// failed and its status.
+const platformClients = new Map<string, ServiceTokenClient>();
+export function resetPlatformTokens(): void { platformClients.clear(); }
 
 class TokenError extends Error {}
-const base64url = (bytes: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const jsonPart = (value: unknown) => base64url(new TextEncoder().encode(JSON.stringify(value)));
 
-// PKCS#8 only ("BEGIN PRIVATE KEY"); a PKCS#1 key or anything else is a configuration error.
+// PKCS#8 ("BEGIN PRIVATE KEY") or PKCS#1 ("BEGIN RSA PRIVATE KEY"); anything else is a configuration error.
 async function signingKey(pem: string): Promise<CryptoKey | null> {
-  const match = /^-----BEGIN PRIVATE KEY-----([A-Za-z0-9+/=\s]+)-----END PRIVATE KEY-----\s*$/.exec(pem.trim());
-  if (!match) return null;
-  try {
-    const der = Uint8Array.from(atob(match[1].replace(/\s+/g, '')), char => char.charCodeAt(0));
-    return await crypto.subtle.importKey('pkcs8', der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
-  } catch { return null; }
+  try { return await importRsaPrivateKey(pem); } catch { return null; }
 }
 
-async function platformToken(cell: { audience: string; scopes: readonly string[] }, clientId: string, key: CryptoKey, fetcher: Fetcher, signal: AbortSignal): Promise<string> {
-  const cached = platformTokens.get(`${clientId}|${cell.audience}`);
-  if (cached && cached.expires > Date.now() / 1000 + TOKEN_REFRESH_MARGIN_SECONDS) return cached.token;
-  const now = Math.floor(Date.now() / 1000);
-  const unsigned = `${jsonPart({ alg: 'RS256', typ: 'JWT' })}.${jsonPart({ iss: clientId, sub: clientId, aud: `${IDENTITY_ORIGIN}/v1/token`, iat: now, exp: now + ASSERTION_LIFETIME_SECONDS, jti: crypto.randomUUID() })}`;
-  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
-  const form = new URLSearchParams({ grant_type: 'client_credentials', audience: cell.audience, scope: cell.scopes.join(' '), client_id: clientId,
-    client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', client_assertion: `${unsigned}.${base64url(signature)}` });
-  const response = await fetcher(`${IDENTITY_ORIGIN}/v1/token`, { method: 'POST', redirect: 'manual', signal,
-    headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString() });
-  // Identity's error body is never read or returned: only that the exchange failed and its status.
-  if (!response.ok || !contentIsJson(response)) { await response.body?.cancel(); throw new TokenError(String(response.status)); }
-  const reply = JSON.parse(await boundedText(response.body, 16 * 1024)) as { access_token?: unknown; expires_in?: unknown };
-  if (typeof reply.access_token !== 'string' || !/^[\x21-\x7E]{16,8192}$/.test(reply.access_token) ||
-      typeof reply.expires_in !== 'number' || !(reply.expires_in > 0)) throw new TokenError(String(response.status));
-  platformTokens.set(`${clientId}|${cell.audience}`, { token: reply.access_token, expires: now + reply.expires_in });
-  return reply.access_token;
+async function platformToken(cell: { audience: string; scopes: readonly string[] }, clientId: string, pem: string, key: CryptoKey, fetcher: Fetcher, signal: AbortSignal): Promise<string> {
+  const id = `${clientId}|${pem}`;
+  let client = platformClients.get(id);
+  if (!client) {
+    client = new ServiceTokenClient({ identityUrl: IDENTITY_ORIGIN, clientId, privateKey: key, refreshMarginSec: TOKEN_REFRESH_MARGIN_SECONDS, requireExpiresIn: true,
+      timeoutMs: UPSTREAM_TIMEOUT_MS });
+    platformClients.set(id, client);
+  }
+  try {
+    // This request's fetcher, not the one of the request that made the client.
+    return await client.token({ audience: cell.audience, scopes: cell.scopes, signal, fetch: (input, init) => fetcher(input, init) });
+  } catch (error) {
+    // Refused or malformed answers keep the old token_error status; timeouts and network failures go to failure().
+    if (error instanceof IdentityError) {
+      if (error.reason === 'too_large') throw new BodyLimitError();
+      if (error.reason === 'redirect') throw new TokenError(String(error.httpStatus ?? 0));
+      if (error.kind === 'http' || error.kind === 'bad_response') throw new TokenError(String(error.status));
+    }
+    throw error;
+  }
 }
 
 // Since 2026-11-03 the cells are reached through the edge gateway (platform-api-gateway SPEC-001):
@@ -473,7 +472,7 @@ async function callCell(input: CallInput, env: Env, cells: Cells, fetcher: Fetch
       signal = deadline;
       let token = env.EMPIRE_OWNER_MCP_TOKEN!;
       if (platform) {
-        try { token = await platformToken(platform, env.IDENTITY_CLIENT_ID!, key!, fetcher, deadline); }
+        try { token = await platformToken(platform, env.IDENTITY_CLIENT_ID!, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM!, key!, fetcher, deadline); }
         catch (error) {
           if (!(error instanceof TokenError) && !(error instanceof SyntaxError)) throw error;
           return { ...base, status: 'token_error', ...(error instanceof TokenError ? { http_status: Number(error.message) } : {}) };
