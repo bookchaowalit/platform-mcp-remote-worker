@@ -197,6 +197,14 @@ def worker_secrets() -> dict[str, str]:
             "IDENTITY_CLIENT_PRIVATE_KEY_PEM",
             "/mcp-hub",
         ),
+        # knowledge_* tools: the hub's own reader key (trusted by platform-knowledge-api for reads
+        # only) and the owner subject its tokens name. Without both the tools answer not_configured.
+        (
+            "KNOWLEDGE_READER_PRIVATE_KEY_PEM",
+            "KNOWLEDGE_READER_PRIVATE_KEY_PEM",
+            "/mcp-hub",
+        ),
+        ("KNOWLEDGE_OWNER_SUBJECT", "KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"),
     ):
         value = resolve(key, path)
         if value:

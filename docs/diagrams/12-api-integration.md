@@ -15,6 +15,7 @@
 | `list_remote_services` | read-only | none |
 | `check_remote_services` | read-only | GET `/healthz` (AI) or `/health` (CRMs), status only |
 | `get_ai_status` | read-only | GET `https://api.bookchaowalit.com/api/ai/status` with `AI_API_READ_TOKEN` |
+| `knowledge_search`, `knowledge_list`, `knowledge_get` | read only | GET `https://solo-knowledge-api-production.up.railway.app/api/v1/{knowledge,store/documents,store/document}` with a 60-second RS256 token the Worker signs (`KNOWLEDGE_READER_PRIVATE_KEY_PEM`, scope `knowledge:read`) |
 | `ask_ai_answer` | spends budget | POST `https://api.bookchaowalit.com/api/ai/answer` with `AI_API_SEARCH_TOKEN` (scope `ai:search`) |
 | `get_agency_workspace` | read-only | GET Agency CRM `/api/v1/crm/agency/workspace` with `AGENCY_CRM_TOKEN` |
 | `get_income_workspace` | read-only | GET Income CRM `/api/v1/crm/agency/workspace` with `INCOME_CRM_TOKEN` |

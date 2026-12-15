@@ -121,6 +121,27 @@ class ConfigurationTests(unittest.TestCase):
             set(payload), {"MCP_TOKEN_SHA256", "IDENTITY_CLIENT_PRIVATE_KEY_PEM"}
         )
 
+    def test_knowledge_reader_key_and_subject_are_forwarded(self):
+        found = {
+            ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
+            ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
+            ("KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"): "unit-test-subject",
+        }
+        requested = []
+
+        def secret(name, path, required=False):
+            requested.append((name, path))
+            return found.get((name, path))
+
+        with patch.object(manage, "resolve", side_effect=secret):
+            payload = manage.worker_secrets()
+        self.assertEqual(
+            payload["KNOWLEDGE_READER_PRIVATE_KEY_PEM"], "unit-test-reader-pem"
+        )
+        self.assertEqual(payload["KNOWLEDGE_OWNER_SUBJECT"], "unit-test-subject")
+        # The MCP on the owner machine can sign writes: its key never goes to the Worker.
+        self.assertNotIn(("KNOWLEDGE_MCP_PRIVATE_KEY_PEM", "/knowledge-mcp"), requested)
+
     def test_deploy_skips_owner_mcp_token_when_absent_and_never_prints_values(self):
         def secret(name, path, required=False):
             if name == "SOLO_MCP_REMOTE_TOKEN":

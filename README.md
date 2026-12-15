@@ -36,6 +36,9 @@ python3 verify.py --bridge
 | `list_cells` | รายชื่อ cell ใน tool hub, host และสถานะ token | metadata |
 | `describe_cell` | operation ย่อจาก `/openapi.json` ของ cell (cache 5 นาที) | GET สาธารณะ; ไม่ส่ง token |
 | `call_cell` | cell API ใต้ `/v1/` ของ cell ใน allowlist | GET/POST/PATCH/PUT ด้วย token `owner-mcp`; ไม่มี DELETE |
+| `knowledge_search` | platform-knowledge-api: ค้น catalog เอกสารระบบ (metadata) | GET; อ่านอย่างเดียว |
+| `knowledge_list` | platform-knowledge-api: รายการเอกสารในคลังตาม prefix (metadata) | GET; อ่านอย่างเดียว |
+| `knowledge_get` | platform-knowledge-api: เนื้อหาเอกสารหนึ่งฉบับ ทีละหน้า 64 KiB | GET; อ่านอย่างเดียว |
 | `ask_ai_answer` | Central AI Gateway: ค้นเว็บแล้วตอบพร้อมแหล่งอ้างอิง | POST `/api/ai/answer` ด้วย token `ai:search`; ใช้เงินต่อครั้ง |
 
 MCP เดิมใน `solo-empire/infra/mcp-server/` ยังเป็น local และมีเครื่องมือเพิ่มเติมที่พึ่ง
@@ -65,6 +68,28 @@ SQLite, filesystem และ Python เครื่องมือเหล่�
 - deadline 90 วินาที, response ไม่เกิน 512 KiB, ไม่ตาม redirect, token ถูก redact
 - ใช้เงิน provider (ค่าค้นเว็บ $0.01 ต่อครั้งบวก token) จึง annotation `readOnlyHint: false` และ
   `MCP_READONLY = "1"` ปิด tool นี้ (`read_only`)
+
+### `knowledge_*` (คลังความรู้ อ่านอย่างเดียว)
+
+เปิดโดยเจ้าของ 2026-12-15 เพื่อให้ AI ทุกตัวที่ต่อ endpoint นี้อ่านคลังความรู้เดียวกันได้
+(space `knowledge-base`: เป้าหมาย แผน การตัดสินใจ บทบาท ไดอารี่; `architecture-docs`: เอกสารระบบ)
+
+- Worker ออก token เอง: RS256 อายุ 60 วินาที, `aud=knowledge-api`, `scope=knowledge:read`,
+  `tenant_id=owner` ค่าพวกนี้ fix ในโค้ด argument ของ tool เปลี่ยนไม่ได้
+- กุญแจเป็นของ hub เอง (Infisical `/mcp-hub` `KNOWLEDGE_READER_PRIVATE_KEY_PEM`) ฝั่ง API ใส่ public key
+  ไว้ใน `KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY` (รายการกุญแจอ่าน) และต้องไม่อยู่ใน
+  `KNOWLEDGE_API_AUTH_WRITE_KEYS` กุญแจของ MCP บนเครื่องเจ้าของ (`/knowledge-mcp`) ไม่ส่งมาที่ Worker
+- ตรวจจริง 2026-12-15: Worker อ่านได้อย่างเดียวเพราะโค้ดส่งแต่ GET ด้วย scope อ่าน แต่ API ที่ deploy อยู่
+  (build 2026-12-10 ก่อน commit `268345b`) ยังรับ token scope เขียนจากกุญแจอ่านทุกชุด รวมกุญแจนี้
+  จนกว่าจะ deploy platform-knowledge-api รุ่นที่มี `KNOWLEDGE_API_AUTH_WRITE_KEYS` การกัน "กุญแจหลุดแล้วเขียนได้"
+  ยังไม่มีผล ตรวจซ้ำ: token scope เขียนที่เซ็นด้วยกุญแจนี้ต้องได้ 401
+- ส่งเฉพาะ GET ไปสาม path ที่ fix: `/api/v1/knowledge`, `/api/v1/store/documents`,
+  `/api/v1/store/document`; host ต้องอยู่ใน `KNOWLEDGE_HOSTS`; ไม่ตาม redirect; deadline 15 วินาที
+- `knowledge_get` คืนเนื้อหาทีละหน้าไม่เกิน 64 KiB พร้อม `next_offset`; error เป็นสถานะคงที่
+  ไม่ส่งข้อความจาก API; token และกุญแจถูก redact จาก output
+- ปิด: ตั้ง `KNOWLEDGE_API_ORIGIN = ""` แล้ว deploy หรือเอา public key ของ hub ออกจาก API
+- ข้อควรรู้: endpoint เดียวกันมี `ask_ai_answer` ที่ส่งคำถามออกไปค้นเว็บ agent จึงอาจนำข้อความจากคลัง
+  ไปเรียบเรียงเป็นคำถามได้ (ข้อจำกัดเดียวกับ CRM ด้านบน)
 
 ## Tool hub
 
