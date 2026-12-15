@@ -853,7 +853,6 @@ test('a long document is returned in pages that join back into the original', as
   }
   assert.equal(joined, content);
   assert.ok(seen.length > 2);
-  assert.deepEqual(documentPage({ document: { content: 'abc' } }, 10), { data: { document: { content: '' } }, content_chars_total: 3, content_offset: 10 });
   // A binary document is named, never returned: the page limit cannot be bypassed with base64.
   assert.deepEqual(documentPage({ document: { path: 'a.png', content_base64: 'AAA=' } }, 0), { data: { document: { path: 'a.png' } }, content_omitted: 'binary' });
   assert.deepEqual(documentPage({ documents: [] }, 0), { data: { documents: [] } });
@@ -878,6 +877,21 @@ test('pages keep every character: a BOM, U+FFFD and astral characters at the cut
     }
     assert.equal(joined, content);
   }
+});
+
+test('knowledge_get is refused in a batch, and an offset inside a character moves to its start', async () => {
+  let fetched = 0;
+  const upstream: typeof fetch = async () => { fetched += 1; return jsonReply({ document: { content: 'x' } }); };
+  const callOf = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'knowledge_get', arguments: { path: 'goals/ACTIVE.md' } } });
+  const response = await handleRequest(request([callOf(1), callOf(2)]), knowledgeConfig, upstream);
+  const replies = await response.json() as { id: number; result: ToolOutput }[];
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.deepEqual(reply.result.structuredContent, { tool: 'knowledge_get', status: 'batch_not_allowed' });
+  assert.equal(fetched, 0);
+  // '😀' is two UTF-16 units: offset 2 is its second half.
+  assert.deepEqual(documentPage({ document: { content: 'a😀b' } }, 2), { data: { document: { content: '😀b' } }, content_chars_total: 4, content_offset: 1 });
+  assert.deepEqual(documentPage({ document: { content: 'a😀b' } }, 3), { data: { document: { content: 'b' } }, content_chars_total: 4, content_offset: 3 });
+  assert.deepEqual(documentPage({ document: { content: 'abc' } }, 10), { data: { document: { content: '' } }, content_chars_total: 3, content_offset: 3 });
 });
 
 test('knowledge_get reads a document larger than the 2 MiB cell limit, and search filters use the API limits', async () => {

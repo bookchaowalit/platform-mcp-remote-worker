@@ -184,6 +184,9 @@ def bootstrap() -> None:
     )
 
 
+KNOWLEDGE_BINDINGS = ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "KNOWLEDGE_OWNER_SUBJECT")
+
+
 def knowledge_enabled() -> bool:
     """The knowledge tools are on only when wrangler.toml names the API origin."""
     try:
@@ -215,11 +218,15 @@ def worker_secrets() -> dict[str, str]:
         ),
         ("KNOWLEDGE_OWNER_SUBJECT", "KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"),
     ):
-        if binding.startswith("KNOWLEDGE_") and not knowledge_enabled():
+        knowledge = binding in KNOWLEDGE_BINDINGS
+        if knowledge and not knowledge_enabled():
             continue
         value = resolve(key, path)
         if value:
             values[binding] = value
+        elif knowledge:
+            # Half a configuration would leave an old binding in use: stop instead.
+            raise RuntimeError("knowledge_credentials_missing")
     # The tool hub's delegated cell token is optional here: a hosted weekly
     # rotation job pushes it too. Deploy only forwards it when Infisical has it.
     owner_mcp = resolve("EMPIRE_AUTOMATION_TOKEN_OWNER_MCP", "/empire-platform")
@@ -269,9 +276,25 @@ def deploy() -> None:
     fixed_command(
         base + ["secret", "bulk"], cwd=HERE, env=env, input=json.dumps(values)
     )
+    removed = []
+    if not knowledge_enabled():
+        # `secret bulk` only adds: with the tools off, take the reader key off the Worker too.
+        for name in KNOWLEDGE_BINDINGS:
+            try:
+                fixed_command(
+                    base + ["secret", "delete", name], cwd=HERE, env=env, input="y\n"
+                )
+                removed.append(name)
+            except RuntimeError:
+                pass  # no such binding
     print(
         json.dumps(
-            {"status": "deployed", "origin": endpoint, "secret_names": sorted(values)}
+            {
+                "status": "deployed",
+                "origin": endpoint,
+                "secret_names": sorted(values),
+                **({"removed_secret_names": removed} if removed else {}),
+            }
         )
     )
 

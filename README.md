@@ -90,6 +90,10 @@ SQLite, filesystem และ Python เครื่องมือเหล่�
 - **สถานะ: ปิดอยู่** (`KNOWLEDGE_API_ORIGIN = ""` ใน `wrangler.toml`; tool ตอบ `not_configured` และ
   `manage.py deploy` ไม่ส่งกุญแจขึ้น Worker) เปิดเมื่อ API รุ่นที่บังคับ write key ถูก deploy และตรวจแล้วว่า
   token scope เขียนจากกุญแจนี้ได้ 401: ใส่ origin ของ API แล้ว deploy ปิดอีกครั้งด้วยค่าว่าง หรือเอา public key ของ hub ออกจาก API
+- `knowledge_get` เรียกใน JSON-RPC batch ไม่ได้ (`batch_not_allowed`) เพราะต้องโหลดทั้งเอกสารก่อนตัดหน้า; อ่าน response ได้ไม่เกิน
+  12 MiB (เอกสารที่ JSON ใหญ่กว่านั้นตอบ `response_too_large`); `offset` นับเป็นหน่วย UTF-16
+- ปิดแล้ว `manage.py deploy` ลบ binding ของกุญแจออกจาก Worker ด้วย; เปิดแล้วขาดกุญแจหรือ subject ตัวใดตัวหนึ่ง deploy จะหยุด
+  (`knowledge_credentials_missing`)
 - `knowledge_get` อ่านเฉพาะเอกสารข้อความ: ไฟล์ binary คืน metadata กับ `content_omitted: binary`; หน้าถัดไปต้องส่ง
   `version = next_version` เพื่อไม่ให้เนื้อหาเลื่อนถ้าเอกสารถูกแก้ระหว่างอ่าน
 - ข้อควรรู้: endpoint เดียวกันมี `ask_ai_answer` ที่ส่งคำถามออกไปค้นเว็บ agent จึงอาจนำข้อความจากคลัง

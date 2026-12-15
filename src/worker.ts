@@ -550,7 +550,10 @@ const KNOWLEDGE_SUBJECT = /^[^\s\x00-\x1f\x7f]{1,512}$/;
 const KNOWLEDGE_PAGE_BYTES = 64 * 1024;
 // The store keeps documents of up to 10 MiB and answers in JSON, so a whole document must fit
 // here before it is cut into pages (lists and search keep the 2 MiB cell limit).
-const KNOWLEDGE_DOCUMENT_READ_LIMIT = 24 * 1024 * 1024;
+// 12 MiB keeps one read (chunks, joined bytes, text and parsed value) well inside the isolate's
+// 128 MiB; a document whose JSON form is larger (heavily escaped text) answers response_too_large.
+// knowledge_get is refused inside a JSON-RPC batch, so two such reads never run at once.
+const KNOWLEDGE_DOCUMENT_READ_LIMIT = 12 * 1024 * 1024;
 const knowledgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 type KnowledgeConfig = { origin: string; issuer: string; subject: string; pem: string };
 
@@ -592,8 +595,11 @@ export function documentPage(data: unknown, offset: number): Result {
     return { data: { ...data, document: meta }, ...(_binary === undefined ? {} : { content_omitted: 'binary' }) };
   }
   const { content, ...meta } = data.document as JsonObject & { content: string };
-  let end = Math.min(offset, content.length);
-  // An offset inside a surrogate pair starts at the pair's second half rather than splitting it twice.
+  // Offsets count UTF-16 code units (JavaScript string positions). One that falls between the two
+  // halves of a character moves back to its start, so a page never begins with half a character.
+  offset = Math.min(offset, content.length);
+  if (offset > 0 && offset < content.length && (content.charCodeAt(offset) & 0xfc00) === 0xdc00 && (content.charCodeAt(offset - 1) & 0xfc00) === 0xd800) offset -= 1;
+  let end = offset;
   for (let bytes = 0; end < content.length;) {
     const code = content.codePointAt(end)!;
     const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
@@ -634,7 +640,7 @@ async function knowledgeRead(tool: string, path: string, query: KnowledgeQuery, 
   }
 }
 
-function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[]): void {
+function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[], alone: boolean): void {
   const space = z.enum(KNOWLEDGE_SPACES).default('knowledge-base').describe('knowledge-base = เอกสารส่วนตัวของเจ้าของ (เป้าหมาย แผน การตัดสินใจ บทบาท ไดอารี่); architecture-docs = เอกสารระบบ');
   const filter = (max: number) => z.string().max(max).optional();
   server.registerTool('knowledge_search', {
@@ -651,9 +657,12 @@ function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, s
   server.registerTool('knowledge_get', {
     description: 'อ่านเนื้อหาเอกสารข้อความหนึ่งฉบับจากคลังความรู้ (อ่านอย่างเดียว); เอกสารยาวคืนทีละหน้า ให้เรียกซ้ำด้วย offset = next_offset และ version = next_version; ไฟล์ binary คืนแค่ metadata',
     inputSchema: { space, path: z.string().min(1).max(500).describe('path จาก knowledge_list เช่น goals/ACTIVE.md'), version: z.number().int().min(1).optional(),
-      offset: z.number().int().min(0).default(0).describe('ตำแหน่งตัวอักษรที่เริ่มอ่าน') },
+      offset: z.number().int().min(0).default(0).describe('ตำแหน่งที่เริ่มอ่าน (หน่วย UTF-16 ตามที่ next_offset คืนมา)') },
     annotations: knowledgeAnnotations,
-  }, async ({ offset, ...query }) => toolResult(await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset), KNOWLEDGE_DOCUMENT_READ_LIMIT)));
+  }, async ({ offset, ...query }) => toolResult(alone
+    ? await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset), KNOWLEDGE_DOCUMENT_READ_LIMIT)
+    // A whole document is held in memory before it is paged: one at a time.
+    : { tool: 'knowledge_get', status: 'batch_not_allowed' }));
 }
 
 // ask_ai_answer: the gateway's web-grounded answer (SPEC-006 of platform-ai-gateway-api).
@@ -765,7 +774,7 @@ function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
     description: `อ่านข้อมูลจากบริการ ${service.id} ผ่าน API ที่อนุญาต`, inputSchema: {}, annotations,
   }, async () => toolResult(await upstream(service, true, fetcher, secrets)));
   registerCellTools(server, env, fetcher, secrets);
-  registerKnowledgeTools(server, env, fetcher, secrets);
+  registerKnowledgeTools(server, env, fetcher, secrets, alone);
   registerAnswerTool(server, env, fetcher, secrets, alone);
   return server;
 }
