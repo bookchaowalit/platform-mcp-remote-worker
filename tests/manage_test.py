@@ -133,7 +133,18 @@ class ConfigurationTests(unittest.TestCase):
             requested.append((name, path))
             return found.get((name, path))
 
-        with patch.object(manage, "resolve", side_effect=secret):
+        # Off (the committed default): the key is not even read, so it cannot be uploaded.
+        with (
+            patch.object(manage, "resolve", side_effect=secret),
+            patch.object(manage, "knowledge_enabled", return_value=False),
+        ):
+            off = manage.worker_secrets()
+        self.assertEqual(set(off), {"MCP_TOKEN_SHA256"})
+        self.assertNotIn(("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"), requested)
+        with (
+            patch.object(manage, "resolve", side_effect=secret),
+            patch.object(manage, "knowledge_enabled", return_value=True),
+        ):
             payload = manage.worker_secrets()
         self.assertEqual(
             payload["KNOWLEDGE_READER_PRIVATE_KEY_PEM"], "unit-test-reader-pem"

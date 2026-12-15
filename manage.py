@@ -184,6 +184,15 @@ def bootstrap() -> None:
     )
 
 
+def knowledge_enabled() -> bool:
+    """The knowledge tools are on only when wrangler.toml names the API origin."""
+    try:
+        data = tomllib.loads((HERE / "wrangler.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return bool(str(data.get("vars", {}).get("KNOWLEDGE_API_ORIGIN", "")).strip())
+
+
 def worker_secrets() -> dict[str, str]:
     token = resolve("SOLO_MCP_REMOTE_TOKEN", "/mcp", True)
     values = {"MCP_TOKEN_SHA256": hashlib.sha256((token or "").encode()).hexdigest()}
@@ -206,6 +215,8 @@ def worker_secrets() -> dict[str, str]:
         ),
         ("KNOWLEDGE_OWNER_SUBJECT", "KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"),
     ):
+        if binding.startswith("KNOWLEDGE_") and not knowledge_enabled():
+            continue
         value = resolve(key, path)
         if value:
             values[binding] = value

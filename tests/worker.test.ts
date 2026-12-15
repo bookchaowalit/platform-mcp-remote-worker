@@ -835,23 +835,67 @@ test('knowledge tools refuse a space, an identity or a write argument before any
 
 test('a long document is returned in pages that join back into the original', async () => {
   const content = 'บันทึกประจำวัน 📓 '.repeat(9000);
-  const { upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'diary/long.md', content } }));
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'diary/long.md', version: 7, content } }));
   let offset = 0;
   let joined = '';
   for (let page = 0; page < 20; page++) {
     const result = await call('knowledge_get', knowledgeConfig, upstream, { path: 'diary/long.md', offset });
-    const out = result.structuredContent as { truncated?: boolean; next_offset?: number; content_chars_total: number; data: { document: { content: string } } };
+    const out = result.structuredContent as { truncated?: boolean; next_offset?: number; next_version?: number; content_chars_total: number; data: { document: { content: string } } };
     assert.equal(out.content_chars_total, content.length);
     assert.ok(new TextEncoder().encode(out.data.document.content).byteLength <= 64 * 1024);
     assert.equal(out.data.document.content.includes('�'), false);
     joined += out.data.document.content;
     if (!out.truncated) break;
     assert.ok(out.next_offset! > offset);
+    // The continuation names the version the offset belongs to.
+    assert.equal(out.next_version, 7);
     offset = out.next_offset!;
   }
   assert.equal(joined, content);
+  assert.ok(seen.length > 2);
   assert.deepEqual(documentPage({ document: { content: 'abc' } }, 10), { data: { document: { content: '' } }, content_chars_total: 3, content_offset: 10 });
-  assert.deepEqual(documentPage({ document: { content_base64: 'AAA=' } }, 0), { data: { document: { content_base64: 'AAA=' } } });
+  // A binary document is named, never returned: the page limit cannot be bypassed with base64.
+  assert.deepEqual(documentPage({ document: { path: 'a.png', content_base64: 'AAA=' } }, 0), { data: { document: { path: 'a.png' } }, content_omitted: 'binary' });
+  assert.deepEqual(documentPage({ documents: [] }, 0), { data: { documents: [] } });
+});
+
+test('pages keep every character: a BOM, U+FFFD and astral characters at the cut', () => {
+  const pieces = ['\uFEFF', 'ก'.repeat(21845), '\uFFFD\uFFFD', '😀'.repeat(20000), '\uFEFFท้าย\uFFFD'];
+  for (const lead of ['', 'a', 'ab', 'abc']) {
+    const content = lead + pieces.join('');
+    let offset = 0;
+    let joined = '';
+    for (let page = 0; page < 10; page++) {
+      const out = documentPage({ document: { version: 2, content } }, offset) as { truncated?: boolean; next_offset?: number; data: { document: { content: string } } };
+      const part = out.data.document.content;
+      assert.ok(new TextEncoder().encode(part).byteLength <= 64 * 1024);
+      // No page ends or starts in the middle of a surrogate pair.
+      assert.equal(/[\uD800-\uDBFF]$/.test(part) || /^[\uDC00-\uDFFF]/.test(part), false);
+      joined += part;
+      if (!out.truncated) break;
+      assert.ok(out.next_offset! > offset, 'a page always moves forward');
+      offset = out.next_offset!;
+    }
+    assert.equal(joined, content);
+  }
+});
+
+test('knowledge_get reads a document larger than the 2 MiB cell limit, and search filters use the API limits', async () => {
+  const content = 'x'.repeat(3 * 1024 * 1024);
+  const { upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'big.md', version: 1, content } }));
+  const big = await call('knowledge_get', knowledgeConfig, upstream, { path: 'big.md', offset: content.length - 10 });
+  assert.deepEqual(big.structuredContent, { tool: 'knowledge_get', status: 'ok', content_chars_total: content.length, content_offset: content.length - 10,
+    data: { space: 'knowledge-base', document: { path: 'big.md', version: 1, content: 'x'.repeat(10) } } });
+  // Lists keep the smaller limit.
+  const list = await call('knowledge_list', knowledgeConfig, upstream, {});
+  assert.deepEqual(list.structuredContent, { tool: 'knowledge_list', status: 'response_too_large' });
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const args of [{ tag: 't'.repeat(61) }, { root_area: 'r'.repeat(81) }, { document_type: 'd'.repeat(81) }, { status: 's'.repeat(101) }, { q: 'q'.repeat(121) }]) {
+    assert.equal((await call('knowledge_search', knowledgeConfig, never, args)).isError, true, Object.keys(args)[0]);
+  }
+  const { seen, upstream: ok } = knowledgeUpstream(() => jsonReply({ summary: {} }));
+  await call('knowledge_search', knowledgeConfig, ok, { tag: 't'.repeat(60), status: 's'.repeat(100) });
+  assert.equal(seen.length, 1);
 });
 
 test('knowledge errors are fixed statuses without the upstream text', async () => {

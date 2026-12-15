@@ -87,7 +87,11 @@ SQLite, filesystem และ Python เครื่องมือเหล่�
   `/api/v1/store/document`; host ต้องอยู่ใน `KNOWLEDGE_HOSTS`; ไม่ตาม redirect; deadline 15 วินาที
 - `knowledge_get` คืนเนื้อหาทีละหน้าไม่เกิน 64 KiB พร้อม `next_offset`; error เป็นสถานะคงที่
   ไม่ส่งข้อความจาก API; token และกุญแจถูก redact จาก output
-- ปิด: ตั้ง `KNOWLEDGE_API_ORIGIN = ""` แล้ว deploy หรือเอา public key ของ hub ออกจาก API
+- **สถานะ: ปิดอยู่** (`KNOWLEDGE_API_ORIGIN = ""` ใน `wrangler.toml`; tool ตอบ `not_configured` และ
+  `manage.py deploy` ไม่ส่งกุญแจขึ้น Worker) เปิดเมื่อ API รุ่นที่บังคับ write key ถูก deploy และตรวจแล้วว่า
+  token scope เขียนจากกุญแจนี้ได้ 401: ใส่ origin ของ API แล้ว deploy ปิดอีกครั้งด้วยค่าว่าง หรือเอา public key ของ hub ออกจาก API
+- `knowledge_get` อ่านเฉพาะเอกสารข้อความ: ไฟล์ binary คืน metadata กับ `content_omitted: binary`; หน้าถัดไปต้องส่ง
+  `version = next_version` เพื่อไม่ให้เนื้อหาเลื่อนถ้าเอกสารถูกแก้ระหว่างอ่าน
 - ข้อควรรู้: endpoint เดียวกันมี `ask_ai_answer` ที่ส่งคำถามออกไปค้นเว็บ agent จึงอาจนำข้อความจากคลัง
   ไปเรียบเรียงเป็นคำถามได้ (ข้อจำกัดเดียวกับ CRM ด้านบน)
 

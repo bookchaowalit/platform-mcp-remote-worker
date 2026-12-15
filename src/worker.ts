@@ -548,6 +548,9 @@ const KNOWLEDGE_TOKEN_SECONDS = 60;
 const KNOWLEDGE_SUBJECT = /^[^\s\x00-\x1f\x7f]{1,512}$/;
 // One page of a document's text, in UTF-8 bytes; the rest is read with `offset`.
 const KNOWLEDGE_PAGE_BYTES = 64 * 1024;
+// The store keeps documents of up to 10 MiB and answers in JSON, so a whole document must fit
+// here before it is cut into pages (lists and search keep the 2 MiB cell limit).
+const KNOWLEDGE_DOCUMENT_READ_LIMIT = 24 * 1024 * 1024;
 const knowledgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 type KnowledgeConfig = { origin: string; issuer: string; subject: string; pem: string };
 
@@ -579,20 +582,34 @@ async function knowledgeToken(config: KnowledgeConfig, key: CryptoKey): Promise<
 }
 
 // A long document comes back one page at a time, so a single call stays small for the model.
+// The page ends on a whole character, found by counting UTF-8 bytes per code point: the text is
+// never decoded again, so every character of the document (a BOM, U+FFFD) comes back as stored.
+// Binary documents (content_base64) are named but not returned: these tools are for text.
 export function documentPage(data: unknown, offset: number): Result {
-  if (!isObject(data) || !isObject(data.document) || typeof data.document.content !== 'string') return { data };
+  if (!isObject(data) || !isObject(data.document)) return { data };
+  if (typeof data.document.content !== 'string') {
+    const { content_base64: _binary, ...meta } = data.document;
+    return { data: { ...data, document: meta }, ...(_binary === undefined ? {} : { content_omitted: 'binary' }) };
+  }
   const { content, ...meta } = data.document as JsonObject & { content: string };
-  const rest = content.slice(offset);
-  const bytes = new TextEncoder().encode(rest);
-  if (bytes.byteLength <= KNOWLEDGE_PAGE_BYTES) return { data: { ...data, document: { ...meta, content: rest } }, content_chars_total: content.length, content_offset: offset };
-  // Cut on a character boundary: a split trailing character decodes as U+FFFD and is dropped.
-  const page = new TextDecoder().decode(bytes.subarray(0, KNOWLEDGE_PAGE_BYTES)).replace(/�+$/, '');
-  return { data: { ...data, document: { ...meta, content: page } }, truncated: true, content_chars_total: content.length, content_offset: offset, next_offset: offset + page.length };
+  let end = Math.min(offset, content.length);
+  // An offset inside a surrogate pair starts at the pair's second half rather than splitting it twice.
+  for (let bytes = 0; end < content.length;) {
+    const code = content.codePointAt(end)!;
+    const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes + size > KNOWLEDGE_PAGE_BYTES) break;
+    bytes += size;
+    end += code > 0xffff ? 2 : 1;
+  }
+  const page = { data: { ...data, document: { ...meta, content: content.slice(offset, end) } }, content_chars_total: content.length, content_offset: offset };
+  if (end >= content.length) return page;
+  // The next page must come from the same version, or an edit in between would shift the text.
+  return { ...page, truncated: true, next_offset: end, ...(typeof meta.version === 'number' ? { next_version: meta.version } : {}) };
 }
 
 type KnowledgeQuery = Record<string, string | number | undefined>;
 async function knowledgeRead(tool: string, path: string, query: KnowledgeQuery, env: Env, fetcher: Fetcher, secrets: string[],
-  shape: (data: unknown) => Result = data => fitResponse(data, secrets)): Promise<Result> {
+  shape: (data: unknown) => Result = data => fitResponse(data, secrets), readLimit = CELL_READ_LIMIT): Promise<Result> {
   const config = knowledgeConfig(env);
   if ('missing' in config) return { tool, status: 'not_configured', missing: config.missing };
   const key = await signingKey(config.pem);
@@ -610,7 +627,7 @@ async function knowledgeRead(tool: string, path: string, query: KnowledgeQuery, 
         return { tool, status: response.ok ? 'invalid_response' : 'http_error', http_status: response.status };
       }
       // Only secret values are replaced: a document's own words (it may say "token") are left as written.
-      return { tool, status: 'ok', ...shape(scrub(JSON.parse(await boundedText(response.body, CELL_READ_LIMIT)), [...secrets, token])) };
+      return { tool, status: 'ok', ...shape(scrub(JSON.parse(await boundedText(response.body, readLimit)), [...secrets, token])) };
     });
   } catch (error) {
     return { tool, status: error instanceof SyntaxError ? 'invalid_response' : String(failure(tool, error, signal).status) };
@@ -619,10 +636,10 @@ async function knowledgeRead(tool: string, path: string, query: KnowledgeQuery, 
 
 function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[]): void {
   const space = z.enum(KNOWLEDGE_SPACES).default('knowledge-base').describe('knowledge-base = เอกสารส่วนตัวของเจ้าของ (เป้าหมาย แผน การตัดสินใจ บทบาท ไดอารี่); architecture-docs = เอกสารระบบ');
-  const filter = z.string().max(120).optional();
+  const filter = (max: number) => z.string().max(max).optional();
   server.registerTool('knowledge_search', {
     description: 'ค้น catalog ของเอกสารระบบ (metadata: ชื่อ ประเภท สถานะ tag) ด้วยคำค้นหรือตัวกรอง; อ่านอย่างเดียว ไม่คืนเนื้อหาเอกสาร',
-    inputSchema: { q: filter, root_area: filter, document_type: filter, status: filter, tag: filter,
+    inputSchema: { q: filter(120), root_area: filter(80), document_type: filter(80), status: filter(100), tag: filter(60),
       limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().min(0).max(5000).default(0) },
     annotations: knowledgeAnnotations,
   }, async input => toolResult(await knowledgeRead('knowledge_search', '/api/v1/knowledge', input, env, fetcher, secrets)));
@@ -632,11 +649,11 @@ function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, s
     annotations: knowledgeAnnotations,
   }, async input => toolResult(await knowledgeRead('knowledge_list', '/api/v1/store/documents', input, env, fetcher, secrets)));
   server.registerTool('knowledge_get', {
-    description: 'อ่านเนื้อหาเอกสารหนึ่งฉบับจากคลังความรู้ (อ่านอย่างเดียว); เอกสารยาวคืนทีละหน้า ให้เรียกซ้ำด้วย offset = next_offset',
+    description: 'อ่านเนื้อหาเอกสารข้อความหนึ่งฉบับจากคลังความรู้ (อ่านอย่างเดียว); เอกสารยาวคืนทีละหน้า ให้เรียกซ้ำด้วย offset = next_offset และ version = next_version; ไฟล์ binary คืนแค่ metadata',
     inputSchema: { space, path: z.string().min(1).max(500).describe('path จาก knowledge_list เช่น goals/ACTIVE.md'), version: z.number().int().min(1).optional(),
       offset: z.number().int().min(0).default(0).describe('ตำแหน่งตัวอักษรที่เริ่มอ่าน') },
     annotations: knowledgeAnnotations,
-  }, async ({ offset, ...query }) => toolResult(await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset))));
+  }, async ({ offset, ...query }) => toolResult(await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset), KNOWLEDGE_DOCUMENT_READ_LIMIT)));
 }
 
 // ask_ai_answer: the gateway's web-grounded answer (SPEC-006 of platform-ai-gateway-api).
