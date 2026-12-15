@@ -22,6 +22,12 @@ export interface Env {
   IDENTITY_CLIENT_ID?: string;
   IDENTITY_CLIENT_PRIVATE_KEY_PEM?: string;
   MCP_READONLY?: string;
+  /** Read-only knowledge tools: the API origin (a host in KNOWLEDGE_HOSTS) and the token issuer are vars. */
+  KNOWLEDGE_API_ORIGIN?: string;
+  KNOWLEDGE_TOKEN_ISSUER?: string;
+  /** The hub's own reader key and the owner subject it signs for (secrets). */
+  KNOWLEDGE_READER_PRIVATE_KEY_PEM?: string;
+  KNOWLEDGE_OWNER_SUBJECT?: string;
   SENTRY_DSN?: string;
 }
 
@@ -530,6 +536,135 @@ function registerCellTools(server: McpServer, env: Env, fetcher: Fetcher, secret
   }, async input => toolResult(await callCell(input, env, cells, fetcher, secrets)));
 }
 
+// --- Knowledge: read-only tools over platform-knowledge-api ----------------
+// The owner's documents (goals, plans, decisions, roles, diary) and the catalog of system docs.
+// The hub signs its own 60-second RS256 token (aud knowledge-api, scope knowledge:read) with a
+// reader key of its own, which the API lists among its read keys
+// (KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY, not the write keys), and these tools send nothing
+// but GET to three fixed paths: the hub cannot change or delete a document.
+export const KNOWLEDGE_HOSTS: readonly string[] = ['solo-knowledge-api-production.up.railway.app'];
+export const KNOWLEDGE_SPACES = ['knowledge-base', 'architecture-docs'] as const;
+const KNOWLEDGE_TOKEN_SECONDS = 60;
+const KNOWLEDGE_SUBJECT = /^[^\s\x00-\x1f\x7f]{1,512}$/;
+// One page of a document's text, in UTF-8 bytes; the rest is read with `offset`.
+const KNOWLEDGE_PAGE_BYTES = 64 * 1024;
+// The store keeps documents of up to 10 MiB and answers in JSON, so a whole document must fit
+// here before it is cut into pages (lists and search keep the 2 MiB cell limit).
+// 12 MiB keeps one read (chunks, joined bytes, text and parsed value) well inside the isolate's
+// 128 MiB; a document whose JSON form is larger (heavily escaped text) answers response_too_large.
+// knowledge_get is refused inside a JSON-RPC batch, so two such reads never run at once.
+const KNOWLEDGE_DOCUMENT_READ_LIMIT = 12 * 1024 * 1024;
+const knowledgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+type KnowledgeConfig = { origin: string; issuer: string; subject: string; pem: string };
+
+function knowledgeConfig(env: Env): KnowledgeConfig | { missing: string } {
+  const origin = httpsOrigin(env.KNOWLEDGE_API_ORIGIN);
+  if (!origin || !KNOWLEDGE_HOSTS.includes(new URL(origin).hostname)) return { missing: 'KNOWLEDGE_API_ORIGIN' };
+  const issuer = httpsOrigin(env.KNOWLEDGE_TOKEN_ISSUER);
+  if (!issuer) return { missing: 'KNOWLEDGE_TOKEN_ISSUER' };
+  const subject = env.KNOWLEDGE_OWNER_SUBJECT ?? '';
+  if (!KNOWLEDGE_SUBJECT.test(subject)) return { missing: 'KNOWLEDGE_OWNER_SUBJECT' };
+  if (!env.KNOWLEDGE_READER_PRIVATE_KEY_PEM) return { missing: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM' };
+  return { origin, issuer, subject, pem: env.KNOWLEDGE_READER_PRIVATE_KEY_PEM };
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+const jsonPart = (value: unknown) => base64Url(new TextEncoder().encode(JSON.stringify(value)));
+
+// Audience, scope and tenant are fixed here: no tool argument reaches the token.
+async function knowledgeToken(config: KnowledgeConfig, key: CryptoKey): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const unsigned = `${jsonPart({ alg: 'RS256', typ: 'JWT' })}.${jsonPart({ iss: config.issuer, aud: 'knowledge-api', sub: config.subject, tenant_id: 'owner',
+    scope: 'knowledge:read', iat: now, nbf: now, exp: now + KNOWLEDGE_TOKEN_SECONDS, jti: crypto.randomUUID() })}`;
+  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
+  return `${unsigned}.${base64Url(new Uint8Array(signature))}`;
+}
+
+// A long document comes back one page at a time, so a single call stays small for the model.
+// The page ends on a whole character, found by counting UTF-8 bytes per code point: the text is
+// never decoded again, so every character of the document (a BOM, U+FFFD) comes back as stored.
+// Binary documents (content_base64) are named but not returned: these tools are for text.
+export function documentPage(data: unknown, offset: number): Result {
+  if (!isObject(data) || !isObject(data.document)) return { data };
+  if (typeof data.document.content !== 'string') {
+    const { content_base64: _binary, ...meta } = data.document;
+    return { data: { ...data, document: meta }, ...(_binary === undefined ? {} : { content_omitted: 'binary' }) };
+  }
+  const { content, ...meta } = data.document as JsonObject & { content: string };
+  // Offsets count UTF-16 code units (JavaScript string positions). One that falls between the two
+  // halves of a character moves back to its start, so a page never begins with half a character.
+  offset = Math.min(offset, content.length);
+  if (offset > 0 && offset < content.length && (content.charCodeAt(offset) & 0xfc00) === 0xdc00 && (content.charCodeAt(offset - 1) & 0xfc00) === 0xd800) offset -= 1;
+  let end = offset;
+  for (let bytes = 0; end < content.length;) {
+    const code = content.codePointAt(end)!;
+    const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes + size > KNOWLEDGE_PAGE_BYTES) break;
+    bytes += size;
+    end += code > 0xffff ? 2 : 1;
+  }
+  const page = { data: { ...data, document: { ...meta, content: content.slice(offset, end) } }, content_chars_total: content.length, content_offset: offset };
+  if (end >= content.length) return page;
+  // The next page must come from the same version, or an edit in between would shift the text.
+  return { ...page, truncated: true, next_offset: end, ...(typeof meta.version === 'number' ? { next_version: meta.version } : {}) };
+}
+
+type KnowledgeQuery = Record<string, string | number | undefined>;
+async function knowledgeRead(tool: string, path: string, query: KnowledgeQuery, env: Env, fetcher: Fetcher, secrets: string[],
+  shape: (data: unknown) => Result = data => fitResponse(data, secrets), readLimit = CELL_READ_LIMIT): Promise<Result> {
+  const config = knowledgeConfig(env);
+  if ('missing' in config) return { tool, status: 'not_configured', missing: config.missing };
+  const key = await signingKey(config.pem);
+  if (!key) return { tool, status: 'not_configured', invalid: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM' };
+  const target = new URL(config.origin + path);
+  for (const [name, value] of Object.entries(query)) if (value !== undefined && value !== '') target.searchParams.set(name, String(value));
+  let signal: AbortSignal | undefined;
+  try {
+    return await withDeadline(async deadline => {
+      signal = deadline;
+      const token = await knowledgeToken(config, key);
+      const response = await fetcher(target, { method: 'GET', redirect: 'manual', signal: deadline, headers: { Accept: 'application/json', Authorization: `Bearer ${token}` } });
+      if (!response.ok || !contentIsJson(response)) {
+        await response.body?.cancel();
+        return { tool, status: response.ok ? 'invalid_response' : 'http_error', http_status: response.status };
+      }
+      // Only secret values are replaced: a document's own words (it may say "token") are left as written.
+      return { tool, status: 'ok', ...shape(scrub(JSON.parse(await boundedText(response.body, readLimit)), [...secrets, token])) };
+    });
+  } catch (error) {
+    return { tool, status: error instanceof SyntaxError ? 'invalid_response' : String(failure(tool, error, signal).status) };
+  }
+}
+
+function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, secrets: string[], alone: boolean): void {
+  const space = z.enum(KNOWLEDGE_SPACES).default('knowledge-base').describe('knowledge-base = เอกสารส่วนตัวของเจ้าของ (เป้าหมาย แผน การตัดสินใจ บทบาท ไดอารี่); architecture-docs = เอกสารระบบ');
+  const filter = (max: number) => z.string().max(max).optional();
+  server.registerTool('knowledge_search', {
+    description: 'ค้น catalog ของเอกสารระบบ (metadata: ชื่อ ประเภท สถานะ tag) ด้วยคำค้นหรือตัวกรอง; อ่านอย่างเดียว ไม่คืนเนื้อหาเอกสาร',
+    inputSchema: { q: filter(120), root_area: filter(80), document_type: filter(80), status: filter(100), tag: filter(60),
+      limit: z.number().int().min(1).max(100).default(20), offset: z.number().int().min(0).max(5000).default(0) },
+    annotations: knowledgeAnnotations,
+  }, async input => toolResult(await knowledgeRead('knowledge_search', '/api/v1/knowledge', input, env, fetcher, secrets)));
+  server.registerTool('knowledge_list', {
+    description: 'แสดงรายการเอกสารในคลังความรู้ตาม path prefix (เช่น goals/, decisions/, diary/entries/2026/12/); คืน metadata เท่านั้น ใช้ก่อน knowledge_get',
+    inputSchema: { space, prefix: z.string().max(500).default(''), limit: z.number().int().min(1).max(200).default(100), offset: z.number().int().min(0).default(0) },
+    annotations: knowledgeAnnotations,
+  }, async input => toolResult(await knowledgeRead('knowledge_list', '/api/v1/store/documents', input, env, fetcher, secrets)));
+  server.registerTool('knowledge_get', {
+    description: 'อ่านเนื้อหาเอกสารข้อความหนึ่งฉบับจากคลังความรู้ (อ่านอย่างเดียว); เอกสารยาวคืนทีละหน้า ให้เรียกซ้ำด้วย offset = next_offset และ version = next_version; ไฟล์ binary คืนแค่ metadata',
+    inputSchema: { space, path: z.string().min(1).max(500).describe('path จาก knowledge_list เช่น goals/ACTIVE.md'), version: z.number().int().min(1).optional(),
+      offset: z.number().int().min(0).default(0).describe('ตำแหน่งที่เริ่มอ่าน (หน่วย UTF-16 ตามที่ next_offset คืนมา)') },
+    annotations: knowledgeAnnotations,
+  }, async ({ offset, ...query }) => toolResult(alone
+    ? await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset), KNOWLEDGE_DOCUMENT_READ_LIMIT)
+    // A whole document is held in memory before it is paged: one at a time.
+    : { tool: 'knowledge_get', status: 'batch_not_allowed' }));
+}
+
 // ask_ai_answer: the gateway's web-grounded answer (SPEC-006 of platform-ai-gateway-api).
 // Body fields other than the question and search options are fixed here: the question is always
 // sent as public data, so it must never carry private material.
@@ -627,7 +762,7 @@ function toolResult(result: Result) {
 function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
   const server = new McpServer({ name: 'solo-empire-mcp-remote', version: '1.0.0' });
   const configured = services(env);
-  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
+  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, env.KNOWLEDGE_READER_PRIVATE_KEY_PEM, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
   server.registerTool('list_remote_services', {
     description: 'แสดงบริการ API ที่ตั้งค่าไว้ โดยไม่เปิดเผย token; การตั้งค่าไม่ยืนยันว่าบริการออนไลน์', inputSchema: {}, annotations,
   }, async () => toolResult({ services: configured.map(service => ({ id: service.id, origin: service.origin, origin_configured: Boolean(service.origin), read_token_configured: Boolean(service.token), availability: 'not_checked' })) }));
@@ -639,6 +774,7 @@ function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
     description: `อ่านข้อมูลจากบริการ ${service.id} ผ่าน API ที่อนุญาต`, inputSchema: {}, annotations,
   }, async () => toolResult(await upstream(service, true, fetcher, secrets)));
   registerCellTools(server, env, fetcher, secrets);
+  registerKnowledgeTools(server, env, fetcher, secrets, alone);
   registerAnswerTool(server, env, fetcher, secrets, alone);
   return server;
 }

@@ -24,6 +24,15 @@ ALLOWED_ORIGINS = ""
 # token (IDENTITY_CLIENT_ID var + IDENTITY_CLIENT_PRIVATE_KEY_PEM secret), not owner-mcp.
 # Client systems are not listed. Set MCP_READONLY = "1" to allow GET only.
 MCP_READONLY = ""
+# knowledge_* tools (read only): platform-knowledge-api and the issuer its tokens must name (Solo
+# Web public origin; not a secret). The host must be in KNOWLEDGE_HOSTS (src/worker.ts). The reader
+# key and owner subject are secrets (manage.py deploy).
+# OFF until platform-knowledge-api runs a build with KNOWLEDGE_API_AUTH_WRITE_KEYS (commit 268345b
+# or later) and a write-scope token signed by the hub's reader key gets 401. Then set this to
+# "https://solo-knowledge-api-production.up.railway.app" and deploy. Empty = tools answer not_configured,
+# and manage.py deploy does not upload the reader key.
+KNOWLEDGE_API_ORIGIN = ""
+KNOWLEDGE_TOKEN_ISSUER = "https://solo-web-one.vercel.app"
 # Identity service client registered in identity-api IDENTITY_SERVICE_CLIENTS_JSON (2026-11-03).
 IDENTITY_CLIENT_ID = "mcp-hub"
 CELLS = '''{

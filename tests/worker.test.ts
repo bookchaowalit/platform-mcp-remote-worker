@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { readFileSync } from 'node:fs';
-import { CELL_HOSTS, GATEWAY_ORIGIN, IDENTITY_ORIGIN, PLATFORM_CELLS, cellBase, cellPath, cellUrl, handleRequest, resetPlatformTokens, type Env } from '../src/worker.js';
+import { CELL_HOSTS, GATEWAY_ORIGIN, IDENTITY_ORIGIN, KNOWLEDGE_HOSTS, PLATFORM_CELLS, cellBase, documentPage, cellPath, cellUrl, handleRequest, resetPlatformTokens, type Env } from '../src/worker.js';
 
 const token = 'local-test-bearer-with-sufficient-entropy';
 const url = 'https://mcp.example.com/mcp';
@@ -87,7 +87,7 @@ test('real SDK initializes, lists the five read-only tools plus the cell hub, an
     try {
       assert.equal(transport.sessionId, undefined);
       const result = await client.listTools();
-      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell', 'ask_ai_answer'].sort());
+      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell', 'ask_ai_answer', 'knowledge_search', 'knowledge_list', 'knowledge_get'].sort());
       for (const tool of result.tools) {
         assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'call_cell' && tool.name !== 'ask_ai_answer');
         assert.equal(tool.annotations?.destructiveHint, tool.name === 'call_cell');
@@ -743,4 +743,188 @@ test('ask_ai_answer in a JSON-RPC batch never calls the gateway', async () => {
   assert.equal(replies.length, 2);
   for (const reply of replies) assert.equal(reply.result.structuredContent?.status, 'batch_not_allowed');
   assert.equal(fetched, 0);
+});
+
+// ---- knowledge_* (platform-knowledge-api, read only) -------------------------------------------
+
+const { privateKey: readerKeyPem, publicKey: readerPublicKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
+});
+const knowledgeOrigin = `https://${KNOWLEDGE_HOSTS[0]}`;
+const knowledgeConfig: Env = { ...env, KNOWLEDGE_API_ORIGIN: knowledgeOrigin, KNOWLEDGE_TOKEN_ISSUER: 'https://web.example.com',
+  KNOWLEDGE_OWNER_SUBJECT: 'owner-subject-1', KNOWLEDGE_READER_PRIVATE_KEY_PEM: readerKeyPem };
+const jsonReply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+function knowledgeUpstream(reply: (request: Request) => Response) {
+  const seen: Request[] = [];
+  const upstream: typeof fetch = async (input, init) => { const req = new Request(input, init); seen.push(req); return reply(req); };
+  return { seen, upstream };
+}
+
+test('knowledge tools stay off, and never fetch, until every setting is valid', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const cases: [Env, Record<string, unknown>][] = [
+    [env, { missing: 'KNOWLEDGE_API_ORIGIN' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_API_ORIGIN: 'https://evil.example.com' }, { missing: 'KNOWLEDGE_API_ORIGIN' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_API_ORIGIN: `${knowledgeOrigin}/api` }, { missing: 'KNOWLEDGE_API_ORIGIN' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_TOKEN_ISSUER: 'http://web.example.com' }, { missing: 'KNOWLEDGE_TOKEN_ISSUER' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_OWNER_SUBJECT: 'two words' }, { missing: 'KNOWLEDGE_OWNER_SUBJECT' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_READER_PRIVATE_KEY_PEM: undefined }, { missing: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM' }],
+    [{ ...knowledgeConfig, KNOWLEDGE_READER_PRIVATE_KEY_PEM: 'not a key' }, { invalid: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM' }],
+  ];
+  for (const [config, expected] of cases) {
+    const result = await call('knowledge_get', config, never, { path: 'goals/ACTIVE.md' });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { tool: 'knowledge_get', status: 'not_configured', ...expected });
+  }
+});
+
+test('knowledge_get sends one GET with a short read-only token the hub signed itself', async () => {
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'goals/ACTIVE.md', version: 3, content: '# เป้าหมาย\nรหัส token ของเอกสาร' } }));
+  const before = Math.floor(Date.now() / 1000);
+  const result = await call('knowledge_get', knowledgeConfig, upstream, { path: 'goals/ACTIVE.md', version: 3 });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent, { tool: 'knowledge_get', status: 'ok', content_chars_total: 31, content_offset: 0,
+    data: { space: 'knowledge-base', document: { path: 'goals/ACTIVE.md', version: 3, content: '# เป้าหมาย\nรหัส token ของเอกสาร' } } });
+  assert.equal(seen.length, 1);
+  const [req] = seen;
+  assert.equal(req.method, 'GET');
+  assert.equal(req.redirect, 'manual');
+  assert.equal(req.url, `${knowledgeOrigin}/api/v1/store/document?space=knowledge-base&path=goals%2FACTIVE.md&version=3`);
+  const [header, payload, signature] = req.headers.get('authorization')!.replace(/^Bearer /, '').split('.');
+  assert.equal(createVerify('RSA-SHA256').update(`${header}.${payload}`).verify(readerPublicKey, Buffer.from(signature, 'base64url')), true);
+  assert.deepEqual(JSON.parse(Buffer.from(header, 'base64url').toString()), { alg: 'RS256', typ: 'JWT' });
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString());
+  const { iat, nbf, exp, jti, ...fixed } = claims;
+  assert.deepEqual(fixed, { iss: 'https://web.example.com', aud: 'knowledge-api', sub: 'owner-subject-1', tenant_id: 'owner', scope: 'knowledge:read' });
+  assert.ok(iat >= before && iat <= before + 5 && nbf === iat && exp - iat === 60);
+  assert.match(jti, /^[0-9a-f-]{36}$/);
+  // Neither the token nor the key reaches the caller.
+  assert.equal(JSON.stringify(result).includes(signature), false);
+  assert.equal(JSON.stringify(result).includes('PRIVATE KEY'), false);
+});
+
+test('knowledge_list and knowledge_search pass only their own filters, as GET', async () => {
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply({ documents: [{ path: 'goals/ACTIVE.md', version: 3 }], total: 1 }));
+  const listed = await call('knowledge_list', knowledgeConfig, upstream, { space: 'architecture-docs', prefix: 'docs/', limit: 5 });
+  assert.deepEqual(listed.structuredContent, { tool: 'knowledge_list', status: 'ok', data: { documents: [{ path: 'goals/ACTIVE.md', version: 3 }], total: 1 } });
+  await call('knowledge_search', knowledgeConfig, upstream, { q: 'เป้าหมาย', tag: 'goal' });
+  assert.deepEqual(seen.map(req => [req.method, req.url]), [
+    ['GET', `${knowledgeOrigin}/api/v1/store/documents?space=architecture-docs&prefix=docs%2F&limit=5&offset=0`],
+    ['GET', `${knowledgeOrigin}/api/v1/knowledge?q=${encodeURIComponent('เป้าหมาย')}&tag=goal&limit=20&offset=0`],
+  ]);
+});
+
+test('knowledge tools refuse a space, an identity or a write argument before any request', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const [name, args] of [
+    ['knowledge_get', { path: 'a.md', space: 'client-acme' }],
+    ['knowledge_get', { path: '' }],
+    ['knowledge_get', { path: 'a.md', offset: -1 }],
+    ['knowledge_list', { limit: 1000 }],
+    ['knowledge_search', { limit: 0 }],
+  ] as [string, Record<string, unknown>][]) {
+    const result = await call(name, knowledgeConfig, never, args);
+    assert.equal(result.isError, true, JSON.stringify(args));
+  }
+  const { client } = await clientFor(knowledgeConfig, never);
+  try {
+    const names = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith('knowledge_'));
+    assert.deepEqual(names.sort(), ['knowledge_get', 'knowledge_list', 'knowledge_search']);
+  } finally { await client.close(); }
+});
+
+test('a long document is returned in pages that join back into the original', async () => {
+  const content = 'บันทึกประจำวัน 📓 '.repeat(9000);
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'diary/long.md', version: 7, content } }));
+  let offset = 0;
+  let joined = '';
+  for (let page = 0; page < 20; page++) {
+    const result = await call('knowledge_get', knowledgeConfig, upstream, { path: 'diary/long.md', offset });
+    const out = result.structuredContent as { truncated?: boolean; next_offset?: number; next_version?: number; content_chars_total: number; data: { document: { content: string } } };
+    assert.equal(out.content_chars_total, content.length);
+    assert.ok(new TextEncoder().encode(out.data.document.content).byteLength <= 64 * 1024);
+    assert.equal(out.data.document.content.includes('�'), false);
+    joined += out.data.document.content;
+    if (!out.truncated) break;
+    assert.ok(out.next_offset! > offset);
+    // The continuation names the version the offset belongs to.
+    assert.equal(out.next_version, 7);
+    offset = out.next_offset!;
+  }
+  assert.equal(joined, content);
+  assert.ok(seen.length > 2);
+  // A binary document is named, never returned: the page limit cannot be bypassed with base64.
+  assert.deepEqual(documentPage({ document: { path: 'a.png', content_base64: 'AAA=' } }, 0), { data: { document: { path: 'a.png' } }, content_omitted: 'binary' });
+  assert.deepEqual(documentPage({ documents: [] }, 0), { data: { documents: [] } });
+});
+
+test('pages keep every character: a BOM, U+FFFD and astral characters at the cut', () => {
+  const pieces = ['\uFEFF', 'ก'.repeat(21845), '\uFFFD\uFFFD', '😀'.repeat(20000), '\uFEFFท้าย\uFFFD'];
+  for (const lead of ['', 'a', 'ab', 'abc']) {
+    const content = lead + pieces.join('');
+    let offset = 0;
+    let joined = '';
+    for (let page = 0; page < 10; page++) {
+      const out = documentPage({ document: { version: 2, content } }, offset) as { truncated?: boolean; next_offset?: number; data: { document: { content: string } } };
+      const part = out.data.document.content;
+      assert.ok(new TextEncoder().encode(part).byteLength <= 64 * 1024);
+      // No page ends or starts in the middle of a surrogate pair.
+      assert.equal(/[\uD800-\uDBFF]$/.test(part) || /^[\uDC00-\uDFFF]/.test(part), false);
+      joined += part;
+      if (!out.truncated) break;
+      assert.ok(out.next_offset! > offset, 'a page always moves forward');
+      offset = out.next_offset!;
+    }
+    assert.equal(joined, content);
+  }
+});
+
+test('knowledge_get is refused in a batch, and an offset inside a character moves to its start', async () => {
+  let fetched = 0;
+  const upstream: typeof fetch = async () => { fetched += 1; return jsonReply({ document: { content: 'x' } }); };
+  const callOf = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'knowledge_get', arguments: { path: 'goals/ACTIVE.md' } } });
+  const response = await handleRequest(request([callOf(1), callOf(2)]), knowledgeConfig, upstream);
+  const replies = await response.json() as { id: number; result: ToolOutput }[];
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.deepEqual(reply.result.structuredContent, { tool: 'knowledge_get', status: 'batch_not_allowed' });
+  assert.equal(fetched, 0);
+  // '😀' is two UTF-16 units: offset 2 is its second half.
+  assert.deepEqual(documentPage({ document: { content: 'a😀b' } }, 2), { data: { document: { content: '😀b' } }, content_chars_total: 4, content_offset: 1 });
+  assert.deepEqual(documentPage({ document: { content: 'a😀b' } }, 3), { data: { document: { content: 'b' } }, content_chars_total: 4, content_offset: 3 });
+  assert.deepEqual(documentPage({ document: { content: 'abc' } }, 10), { data: { document: { content: '' } }, content_chars_total: 3, content_offset: 3 });
+});
+
+test('knowledge_get reads a document larger than the 2 MiB cell limit, and search filters use the API limits', async () => {
+  const content = 'x'.repeat(3 * 1024 * 1024);
+  const { upstream } = knowledgeUpstream(() => jsonReply({ space: 'knowledge-base', document: { path: 'big.md', version: 1, content } }));
+  const big = await call('knowledge_get', knowledgeConfig, upstream, { path: 'big.md', offset: content.length - 10 });
+  assert.deepEqual(big.structuredContent, { tool: 'knowledge_get', status: 'ok', content_chars_total: content.length, content_offset: content.length - 10,
+    data: { space: 'knowledge-base', document: { path: 'big.md', version: 1, content: 'x'.repeat(10) } } });
+  // Lists keep the smaller limit.
+  const list = await call('knowledge_list', knowledgeConfig, upstream, {});
+  assert.deepEqual(list.structuredContent, { tool: 'knowledge_list', status: 'response_too_large' });
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const args of [{ tag: 't'.repeat(61) }, { root_area: 'r'.repeat(81) }, { document_type: 'd'.repeat(81) }, { status: 's'.repeat(101) }, { q: 'q'.repeat(121) }]) {
+    assert.equal((await call('knowledge_search', knowledgeConfig, never, args)).isError, true, Object.keys(args)[0]);
+  }
+  const { seen, upstream: ok } = knowledgeUpstream(() => jsonReply({ summary: {} }));
+  await call('knowledge_search', knowledgeConfig, ok, { tag: 't'.repeat(60), status: 's'.repeat(100) });
+  assert.equal(seen.length, 1);
+});
+
+test('knowledge errors are fixed statuses without the upstream text', async () => {
+  const cases: [() => Response | Promise<Response>, Record<string, unknown>][] = [
+    [() => jsonReply({ error: 'private upstream detail' }, 403), { status: 'http_error', http_status: 403 }],
+    [() => new Response('<html>private</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }), { status: 'invalid_response', http_status: 200 }],
+    [() => new Response('{broken', { status: 200, headers: { 'Content-Type': 'application/json' } }), { status: 'invalid_response' }],
+    [() => new Response(null, { status: 302, headers: { Location: 'https://evil.example.com/' } }), { status: 'http_error', http_status: 302 }],
+    [() => { throw new Error('private network detail'); }, { status: 'upstream_error' }],
+  ];
+  for (const [reply, expected] of cases) {
+    const upstream: typeof fetch = async () => reply();
+    const result = await call('knowledge_get', knowledgeConfig, upstream, { path: 'goals/ACTIVE.md' });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { tool: 'knowledge_get', ...expected });
+    assert.equal(JSON.stringify(result).includes('private'), false);
+  }
 });

@@ -121,6 +121,38 @@ class ConfigurationTests(unittest.TestCase):
             set(payload), {"MCP_TOKEN_SHA256", "IDENTITY_CLIENT_PRIVATE_KEY_PEM"}
         )
 
+    def test_knowledge_reader_key_and_subject_are_forwarded(self):
+        found = {
+            ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
+            ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
+            ("KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"): "unit-test-subject",
+        }
+        requested = []
+
+        def secret(name, path, required=False):
+            requested.append((name, path))
+            return found.get((name, path))
+
+        # Off (the committed default): the key is not even read, so it cannot be uploaded.
+        with (
+            patch.object(manage, "resolve", side_effect=secret),
+            patch.object(manage, "knowledge_enabled", return_value=False),
+        ):
+            off = manage.worker_secrets()
+        self.assertEqual(set(off), {"MCP_TOKEN_SHA256"})
+        self.assertNotIn(("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"), requested)
+        with (
+            patch.object(manage, "resolve", side_effect=secret),
+            patch.object(manage, "knowledge_enabled", return_value=True),
+        ):
+            payload = manage.worker_secrets()
+        self.assertEqual(
+            payload["KNOWLEDGE_READER_PRIVATE_KEY_PEM"], "unit-test-reader-pem"
+        )
+        self.assertEqual(payload["KNOWLEDGE_OWNER_SUBJECT"], "unit-test-subject")
+        # The MCP on the owner machine can sign writes: its key never goes to the Worker.
+        self.assertNotIn(("KNOWLEDGE_MCP_PRIVATE_KEY_PEM", "/knowledge-mcp"), requested)
+
     def test_deploy_skips_owner_mcp_token_when_absent_and_never_prints_values(self):
         def secret(name, path, required=False):
             if name == "SOLO_MCP_REMOTE_TOKEN":
@@ -156,6 +188,46 @@ class ConfigurationTests(unittest.TestCase):
         printed = out.getvalue()
         self.assertNotIn("unit-test", printed)
         self.assertEqual(json.loads(printed)["secret_names"], ["MCP_TOKEN_SHA256"])
+        # Knowledge tools are off here (no origin): the reader key bindings are deleted, after the upload.
+        self.assertEqual(
+            [args[-3:] for args, _ in runs[2:]],
+            [
+                ["secret", "delete", "KNOWLEDGE_READER_PRIVATE_KEY_PEM"],
+                ["secret", "delete", "KNOWLEDGE_OWNER_SUBJECT"],
+            ],
+        )
+        self.assertEqual(
+            json.loads(printed)["removed_secret_names"],
+            ["KNOWLEDGE_READER_PRIVATE_KEY_PEM", "KNOWLEDGE_OWNER_SUBJECT"],
+        )
+
+    def test_knowledge_on_needs_both_credentials_and_keeps_the_bindings(self):
+        found = {
+            ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
+            ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
+        }
+        with (
+            patch.object(
+                manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))
+            ),
+            patch.object(manage, "knowledge_enabled", return_value=True),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "^knowledge_credentials_missing$"
+            ):
+                manage.worker_secrets()
+        with tempfile.TemporaryDirectory() as directory:
+            toml = Path(directory) / "wrangler.toml"
+            with patch.object(manage, "HERE", Path(directory)):
+                self.assertFalse(manage.knowledge_enabled())
+                toml.write_text('[vars]\nKNOWLEDGE_API_ORIGIN = ""\n')
+                self.assertFalse(manage.knowledge_enabled())
+                toml.write_text(
+                    '[vars]\nKNOWLEDGE_API_ORIGIN = "https://k.example.com"\n'
+                )
+                self.assertTrue(manage.knowledge_enabled())
+        # The committed configuration ships with the tools off.
+        self.assertFalse(manage.knowledge_enabled())
 
     def test_wrangler_toml_keeps_public_origin_for_plain_deploys(self):
         data = tomllib.loads((MODULE.parent / "wrangler.toml").read_text())
