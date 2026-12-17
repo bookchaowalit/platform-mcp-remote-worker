@@ -185,6 +185,10 @@ def bootstrap() -> None:
 
 
 KNOWLEDGE_BINDINGS = ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "KNOWLEDGE_OWNER_SUBJECT")
+# Optional bindings: pushed only when their feature has its inputs; deploy takes them off the Worker otherwise.
+INBOX_BINDING = "KNOWLEDGE_INBOX_PRIVATE_KEY_PEM"
+GPT_BINDING = "GPT_TOKEN_SHA256"
+OPTIONAL_BINDINGS = (*KNOWLEDGE_BINDINGS, INBOX_BINDING, GPT_BINDING)
 
 
 def knowledge_enabled() -> bool:
@@ -227,6 +231,16 @@ def worker_secrets() -> dict[str, str]:
         elif knowledge:
             # Half a configuration would leave an old binding in use: stop instead.
             raise RuntimeError("knowledge_credentials_missing")
+    # Inbox writer key (knowledge_note, POST /gpt/note): read only with the knowledge tools on, and
+    # never the reader key. Missing means the inbox stays off (not_configured), not an error.
+    if knowledge_enabled():
+        inbox_key = resolve("KNOWLEDGE_INBOX_PRIVATE_KEY_PEM", "/mcp-hub")
+        if inbox_key:
+            values[INBOX_BINDING] = inbox_key
+    # GPT Action bearer: the Worker keeps only its SHA-256, the same way as the MCP token.
+    gpt_token = resolve("GPT_ACTION_TOKEN", "/mcp-hub")
+    if gpt_token:
+        values[GPT_BINDING] = hashlib.sha256(gpt_token.encode()).hexdigest()
     # The tool hub's delegated cell token is optional here: a hosted weekly
     # rotation job pushes it too. Deploy only forwards it when Infisical has it.
     owner_mcp = resolve("EMPIRE_AUTOMATION_TOKEN_OWNER_MCP", "/empire-platform")
@@ -277,16 +291,17 @@ def deploy() -> None:
         base + ["secret", "bulk"], cwd=HERE, env=env, input=json.dumps(values)
     )
     removed = []
-    if not knowledge_enabled():
-        # `secret bulk` only adds: with the tools off, take the reader key off the Worker too.
-        for name in KNOWLEDGE_BINDINGS:
-            try:
-                fixed_command(
-                    base + ["secret", "delete", name], cwd=HERE, env=env, input="y\n"
-                )
-                removed.append(name)
-            except RuntimeError:
-                pass  # no such binding
+    # `secret bulk` only adds: take off every optional binding this deploy does not set (feature off).
+    for name in OPTIONAL_BINDINGS:
+        if name in values:
+            continue
+        try:
+            fixed_command(
+                base + ["secret", "delete", name], cwd=HERE, env=env, input="y\n"
+            )
+            removed.append(name)
+        except RuntimeError:
+            pass  # no such binding
     print(
         json.dumps(
             {

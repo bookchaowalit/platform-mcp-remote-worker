@@ -87,9 +87,9 @@ test('real SDK initializes, lists the five read-only tools plus the cell hub, an
     try {
       assert.equal(transport.sessionId, undefined);
       const result = await client.listTools();
-      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell', 'ask_ai_answer', 'knowledge_search', 'knowledge_list', 'knowledge_get'].sort());
+      assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['list_remote_services', 'check_remote_services', 'get_ai_status', 'get_agency_workspace', 'get_income_workspace', 'list_cells', 'describe_cell', 'call_cell', 'ask_ai_answer', 'knowledge_search', 'knowledge_list', 'knowledge_get', 'knowledge_note'].sort());
       for (const tool of result.tools) {
-        assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'call_cell' && tool.name !== 'ask_ai_answer');
+        assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'call_cell' && tool.name !== 'ask_ai_answer' && tool.name !== 'knowledge_note');
         assert.equal(tool.annotations?.destructiveHint, tool.name === 'call_cell');
       }
       const method = (result.tools.find(tool => tool.name === 'call_cell')?.inputSchema.properties as Record<string, { enum?: string[] }>).method;
@@ -829,7 +829,7 @@ test('knowledge tools refuse a space, an identity or a write argument before any
   const { client } = await clientFor(knowledgeConfig, never);
   try {
     const names = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith('knowledge_'));
-    assert.deepEqual(names.sort(), ['knowledge_get', 'knowledge_list', 'knowledge_search']);
+    assert.deepEqual(names.sort(), ['knowledge_get', 'knowledge_list', 'knowledge_note', 'knowledge_search']);
   } finally { await client.close(); }
 });
 
@@ -927,4 +927,232 @@ test('knowledge errors are fixed statuses without the upstream text', async () =
     assert.deepEqual(result.structuredContent, { tool: 'knowledge_get', ...expected });
     assert.equal(JSON.stringify(result).includes('private'), false);
   }
+});
+
+// ---- knowledge_note and /gpt/* (inbox: create-only notes; a GPT Action) -------------------------
+
+const { privateKey: inboxKeyPem, publicKey: inboxPublicKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
+});
+const inboxEnv: Env = { ...knowledgeConfig, KNOWLEDGE_INBOX_PRIVATE_KEY_PEM: inboxKeyPem };
+const inboxPath = `${knowledgeOrigin}/api/v1/store/inbox`;
+const gptToken = 'gpt-action-private-test-bearer-value';
+const gptEnv: Env = { ...inboxEnv, PUBLIC_ORIGIN: 'https://mcp.example.com', GPT_TOKEN_SHA256: createHash('sha256').update(gptToken).digest('hex'),
+  GPT_READ_PREFIXES: JSON.stringify([{ space: 'knowledge-base', prefix: 'goals/' }]) };
+const created = { space: 'knowledge-base', path: 'inbox/claude/2026-12-17/010203-abcdef12.md', version: 1 };
+const gptUrl = (path: string) => `https://mcp.example.com${path}`;
+const gptPost = (path: string, body: unknown, headers: Record<string, string> = { Authorization: `Bearer ${gptToken}` }) =>
+  new Request(gptUrl(path), { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+const gptGet = (path: string, headers: Record<string, string> = { Authorization: `Bearer ${gptToken}` }) => new Request(gptUrl(path), { headers });
+
+test('knowledge_note stays off, and never fetches, until its inbox key and the knowledge origin are set', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const cases: [Env, Record<string, unknown>][] = [
+    [env, { missing: 'KNOWLEDGE_API_ORIGIN' }],
+    [knowledgeConfig, { missing: 'KNOWLEDGE_INBOX_PRIVATE_KEY_PEM' }],
+    [{ ...inboxEnv, KNOWLEDGE_INBOX_PRIVATE_KEY_PEM: 'not a key' }, { invalid: 'KNOWLEDGE_INBOX_PRIVATE_KEY_PEM' }],
+    [{ ...inboxEnv, KNOWLEDGE_READER_PRIVATE_KEY_PEM: undefined, KNOWLEDGE_INBOX_PRIVATE_KEY_PEM: undefined }, { missing: 'KNOWLEDGE_INBOX_PRIVATE_KEY_PEM' }],
+  ];
+  for (const [config, expected] of cases) {
+    const result = await call('knowledge_note', config, never, { title: 'Idea', content: 'text' });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { tool: 'knowledge_note', status: 'not_configured', ...expected });
+  }
+});
+
+test('knowledge_note writes one create-only note with a token signed by the inbox key, never the reader key', async () => {
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply({ ...created, extra: 'not passed on' }, 201));
+  const result = await call('knowledge_note', inboxEnv, upstream, { title: 'Idea', content: '# Hi\nbody', tags: ['ai-idea'] });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent, { tool: 'knowledge_note', status: 'ok', ...created });
+  assert.equal(seen.length, 1);
+  const [req] = seen;
+  assert.equal(req.method, 'POST');
+  assert.equal(req.redirect, 'manual');
+  assert.equal(req.url, inboxPath);
+  assert.deepEqual(await req.json(), { source: 'claude', title: 'Idea', content: '# Hi\nbody', tags: ['ai-idea'] });
+  const [header, payload, signature] = req.headers.get('authorization')!.replace(/^Bearer /, '').split('.');
+  const signed = `${header}.${payload}`;
+  assert.equal(createVerify('RSA-SHA256').update(signed).verify(inboxPublicKey, Buffer.from(signature, 'base64url')), true);
+  assert.equal(createVerify('RSA-SHA256').update(signed).verify(readerPublicKey, Buffer.from(signature, 'base64url')), false);
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString());
+  assert.deepEqual({ ...claims, iat: 0, nbf: 0, exp: 0, jti: '' }, { iss: 'https://web.example.com', aud: 'knowledge-api', sub: 'owner-subject-1', tenant_id: 'owner', scope: 'knowledge:inbox', iat: 0, nbf: 0, exp: 0, jti: '' });
+  assert.equal(claims.exp - claims.iat, 60);
+  assert.equal(JSON.stringify(result).includes(signature), false);
+});
+
+test('knowledge_note is refused in read-only mode and in a JSON-RPC batch, before any request', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const valid = { title: 'Idea', content: 'text' };
+  const readOnly = await call('knowledge_note', { ...inboxEnv, MCP_READONLY: '1' }, never, valid);
+  assert.deepEqual(readOnly.structuredContent, { tool: 'knowledge_note', status: 'read_only' });
+  const ask = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'knowledge_note', arguments: valid } });
+  const replies = await (await handleRequest(request([ask(1), ask(2)]), inboxEnv, never)).json() as { result: ToolOutput }[];
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.equal(reply.result.structuredContent?.status, 'batch_not_allowed');
+});
+
+test('knowledge_note refuses a blank title, and a bad tag, before any request', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const blank = await call('knowledge_note', inboxEnv, never, { title: '   ', content: 'text' });
+  assert.deepEqual(blank.structuredContent, { tool: 'knowledge_note', status: 'invalid_request', reason: 'title_invalid' });
+  const controlled = await call('knowledge_note', inboxEnv, never, { title: 'two\nlines', content: 'text' });
+  assert.equal(controlled.structuredContent?.status, 'invalid_request');
+  for (const args of [{ title: 'a', content: 'b', tags: ['Upper'] }, { title: 'a', content: 'b', source: 'chatgpt' }, { title: 'a', content: 'b', path: 'x.md' }]) {
+    assert.equal((await call('knowledge_note', inboxEnv, never, args)).isError, true, JSON.stringify(args));
+  }
+});
+
+test('knowledge_note errors are fixed statuses without the upstream text', async () => {
+  const cases: [() => Response, Record<string, unknown>][] = [
+    [() => jsonReply({ error: { code: 'version_conflict', message: 'private detail' } }, 409), { status: 'http_error', http_status: 409 }],
+    [() => jsonReply({ error: 'private detail' }, 403), { status: 'http_error', http_status: 403 }],
+    [() => new Response('{"space":"x"}', { status: 201, headers: { 'Content-Type': 'application/json' } }), { status: 'invalid_response' }],
+    [() => new Response('<html>private</html>', { status: 201, headers: { 'Content-Type': 'text/html' } }), { status: 'invalid_response' }],
+  ];
+  for (const [reply, expected] of cases) {
+    const result = await call('knowledge_note', inboxEnv, async () => reply(), { title: 'Idea', content: 'text' });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { tool: 'knowledge_note', ...expected });
+    assert.equal(JSON.stringify(result).includes('private'), false);
+  }
+});
+
+test('/gpt/openapi.json is public and names only the public origin and bearer auth', async () => {
+  const response = await handleRequest(gptGet('/gpt/openapi.json', {}), { PUBLIC_ORIGIN: 'https://mcp.example.com' });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const text = await response.text();
+  const spec = JSON.parse(text) as { openapi: string; servers: { url: string }[]; paths: Record<string, Record<string, { operationId: string }>>; components: { securitySchemes: Record<string, unknown> } };
+  assert.equal(spec.openapi, '3.1.0');
+  assert.deepEqual(spec.servers, [{ url: 'https://mcp.example.com' }]);
+  assert.equal(spec.paths['/gpt/note'].post.operationId, 'saveNote');
+  assert.equal(spec.paths['/gpt/search'].get.operationId, 'searchNotes');
+  assert.deepEqual(spec.components.securitySchemes, { bearerAuth: { type: 'http', scheme: 'bearer' } });
+  assert.equal(text.includes(gptToken), false);
+  assert.equal(text.includes('PRIVATE KEY'), false);
+  assert.equal((await handleRequest(gptGet('/gpt/openapi.json', {}), {})).status, 503);
+});
+
+test('the GPT bearer and the MCP token each open only their own routes', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const note = { title: 'Idea', content: 'text' };
+  assert.equal((await handleRequest(gptPost('/gpt/note', note, { Authorization: `Bearer ${token}` }), gptEnv, never)).status, 401);
+  assert.equal((await handleRequest(request(rpc, { Authorization: `Bearer ${gptToken}` }), gptEnv, never)).status, 401);
+  assert.equal((await handleRequest(gptGet('/gpt/search?q=goal', { Authorization: `Bearer ${token}` }), gptEnv, never)).status, 401);
+  assert.equal((await handleRequest(gptPost('/gpt/note', note), { ...gptEnv, GPT_TOKEN_SHA256: undefined }, never)).status, 503);
+  assert.equal((await handleRequest(gptGet('/gpt/search?q=goal'), { ...gptEnv, GPT_TOKEN_SHA256: undefined }, never)).status, 503);
+  assert.equal((await handleRequest(gptGet('/gpt/note'), gptEnv, never)).status, 405);
+  assert.equal((await handleRequest(gptGet('/gpt/unknown'), gptEnv, never)).status, 404);
+});
+
+test('/gpt/note writes one inbox note with source chatgpt and answers only space, path and version', async () => {
+  const { seen, upstream } = knowledgeUpstream(() => jsonReply(created, 201));
+  const response = await handleRequest(gptPost('/gpt/note', { title: 'Idea', content: 'text', tags: ['gpt-idea'] }), gptEnv, upstream);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: 'ok', ...created });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, inboxPath);
+  assert.deepEqual(await seen[0].json(), { source: 'chatgpt', title: 'Idea', content: 'text', tags: ['gpt-idea'] });
+  // Strict body: a caller cannot name the source or the path.
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  for (const [raw, status, code] of [
+    [{ title: 'a', content: 'b', source: 'claude' }, 400, 'invalid_body'],
+    [{ title: 'a', content: 'b', path: 'notes/x.md' }, 400, 'invalid_body'],
+    [{ title: 'a' }, 400, 'invalid_body'],
+    [{ title: 'a', content: 'b', tags: ['Upper'] }, 400, 'invalid_body'],
+    ['not json', 400, 'invalid_json'],
+  ] as [unknown, number, string][]) {
+    const bad = await handleRequest(gptPost('/gpt/note', raw), gptEnv, never);
+    assert.deepEqual([bad.status, (await bad.json() as { error: string }).error], [status, code], JSON.stringify(raw));
+  }
+  const wrongType = new Request(gptUrl('/gpt/note'), { method: 'POST', headers: { Authorization: `Bearer ${gptToken}`, 'Content-Type': 'text/plain' }, body: '{}' });
+  assert.equal((await handleRequest(wrongType, gptEnv, never)).status, 415);
+  // Off without the inbox key, and refused in read-only mode, both before any request.
+  const offResponse = await handleRequest(gptPost('/gpt/note', { title: 'a', content: 'b' }), { ...gptEnv, KNOWLEDGE_INBOX_PRIVATE_KEY_PEM: undefined }, never);
+  assert.deepEqual([offResponse.status, await offResponse.json()], [503, { status: 'not_configured', missing: 'KNOWLEDGE_INBOX_PRIVATE_KEY_PEM' }]);
+  const readOnly = await handleRequest(gptPost('/gpt/note', { title: 'a', content: 'b' }), { ...gptEnv, MCP_READONLY: '1' }, never);
+  assert.equal(readOnly.status, 403);
+  // An upstream refusal is a fixed status with no upstream text.
+  const refused = await handleRequest(gptPost('/gpt/note', { title: 'a', content: 'b' }), gptEnv, async () => jsonReply({ error: { message: 'private detail' } }, 409));
+  assert.deepEqual([refused.status, await refused.json()], [502, { status: 'http_error', http_status: 409 }]);
+});
+
+// The search reads its folders through the store list and get routes, each with the reader token.
+function gptSearchUpstream(documents: Record<string, string>, listed: { path: string; version?: number }[] = Object.keys(documents).map(path => ({ path, version: 1 }))) {
+  return knowledgeUpstream(req => {
+    const url = new URL(req.url);
+    if (url.pathname === '/api/v1/store/documents') return jsonReply({ documents: listed, total: listed.length });
+    const path = url.searchParams.get('path') ?? '';
+    if (!(path in documents)) return jsonReply({ error: 'not_found' }, 404);
+    return jsonReply({ space: 'knowledge-base', document: { path, version: 1, content: documents[path] } });
+  });
+}
+
+test('/gpt/search returns path, title and a short snippet from the allowed folder only', async () => {
+  const goals = '---\ntitle: "Goals"\nstatus: inbox\n---\n\n# เป้าหมาย\nปีนี้ตั้งเป้า token ใหม่และพักผ่อน';
+  const { seen, upstream } = gptSearchUpstream({ 'goals/ACTIVE.md': goals, 'goals/other.md': 'ไม่เกี่ยว' },
+    [{ path: 'goals/ACTIVE.md', version: 1 }, { path: 'goals/other.md', version: 1 }, { path: 'other/secret.md', version: 1 }]);
+  const response = await handleRequest(gptGet('/gpt/search?q=' + encodeURIComponent('ตั้งเป้า') + '&limit=5'), gptEnv, upstream);
+  assert.equal(response.status, 200);
+  const body = await response.json() as { status: string; results: Record<string, unknown>[] };
+  assert.equal(body.status, 'ok');
+  assert.equal(body.results.length, 1);
+  assert.deepEqual(Object.keys(body.results[0]).sort(), ['path', 'snippet', 'space', 'title']);
+  assert.equal(body.results[0].path, 'goals/ACTIVE.md');
+  assert.equal(body.results[0].title, 'Goals');
+  assert.match(String(body.results[0].snippet), /ตั้งเป้า/);
+  assert.ok(String(body.results[0].snippet).length <= 240);
+  assert.equal(JSON.stringify(body).includes('status: inbox'), false);
+  // Only the list and the two allowed documents were read, each with a short read-only token.
+  assert.deepEqual(seen.map(req => new URL(req.url).pathname + new URL(req.url).search).sort(), [
+    '/api/v1/store/document?space=knowledge-base&path=goals%2FACTIVE.md',
+    '/api/v1/store/document?space=knowledge-base&path=goals%2Fother.md',
+    '/api/v1/store/documents?space=knowledge-base&prefix=goals%2F&limit=200&offset=0',
+  ]);
+  for (const req of seen) {
+    const [, payload] = req.headers.get('authorization')!.replace(/^Bearer /, '').split('.');
+    assert.equal(JSON.parse(Buffer.from(payload, 'base64url').toString()).scope, 'knowledge:read');
+  }
+});
+
+test('/gpt/search is off without GPT_READ_PREFIXES, refuses bad prefixes, and checks its query before any request', async () => {
+  const never: typeof fetch = async () => assert.fail('must not fetch');
+  const off = await handleRequest(gptGet('/gpt/search?q=goal'), { ...gptEnv, GPT_READ_PREFIXES: '' }, never);
+  assert.deepEqual([off.status, await off.json()], [503, { status: 'not_configured', missing: 'GPT_READ_PREFIXES' }]);
+  for (const prefixes of [
+    [{ space: 'knowledge-base', prefix: 'goals' }],
+    [{ space: 'knowledge-base', prefix: '' }],
+    [{ space: 'knowledge-base', prefix: '../secret/' }],
+    [{ space: 'knowledge-base', prefix: 'a//b/' }],
+    [{ space: 'client-acme', prefix: 'goals/' }],
+    '{"space":"knowledge-base","prefix":"goals/"}',
+    '[{"space":"knowledge-base","prefix":"goals/","extra":1}]',
+    [{ space: 'knowledge-base', prefix: 'goals/' }, { space: 'knowledge-base', prefix: 'a/' }, { space: 'knowledge-base', prefix: 'b/' },
+      { space: 'knowledge-base', prefix: 'c/' }, { space: 'knowledge-base', prefix: 'd/' }, { space: 'knowledge-base', prefix: 'e/' }],
+  ]) {
+    const raw = typeof prefixes === 'string' ? prefixes : JSON.stringify(prefixes);
+    const response = await handleRequest(gptGet('/gpt/search?q=goal'), { ...gptEnv, GPT_READ_PREFIXES: raw }, never);
+    assert.deepEqual([response.status, (await response.json() as { status?: string }).status], [503, 'not_configured'], raw);
+  }
+  for (const search of ['/gpt/search', '/gpt/search?q=', '/gpt/search?q=a&q=b', `/gpt/search?q=${'x'.repeat(121)}`]) {
+    assert.equal((await handleRequest(gptGet(search), gptEnv, never)).status, 400, search);
+  }
+  for (const limit of ['0', '21', '1&limit=2', 'many']) {
+    assert.equal((await handleRequest(gptGet(`/gpt/search?q=goal&limit=${limit}`), gptEnv, never)).status, 400, limit);
+  }
+});
+
+test('/gpt/search reads at most 30 documents and says when it stopped', async () => {
+  const documents: Record<string, string> = {};
+  const listed: { path: string; version: number }[] = [];
+  for (let index = 0; index < 40; index++) { documents[`goals/n${index}.md`] = `match ${index}`; listed.push({ path: `goals/n${index}.md`, version: 1 }); }
+  const { seen, upstream } = gptSearchUpstream(documents, listed);
+  const response = await handleRequest(gptGet('/gpt/search?q=match&limit=20'), gptEnv, upstream);
+  const body = await response.json() as { results: unknown[]; examined: number; truncated: boolean };
+  assert.equal(body.results.length, 20);
+  assert.equal(body.examined, 20);
+  assert.equal(seen.filter(req => new URL(req.url).pathname === '/api/v1/store/document').length, 20);
+  const noMatch = await (await handleRequest(gptGet('/gpt/search?q=absent'), gptEnv, upstream)).json() as { examined: number; truncated: boolean };
+  assert.deepEqual([noMatch.examined, noMatch.truncated], [30, true]);
 });
