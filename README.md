@@ -99,6 +99,41 @@ SQLite, filesystem และ Python เครื่องมือเหล่�
 - ข้อควรรู้: endpoint เดียวกันมี `ask_ai_answer` ที่ส่งคำถามออกไปค้นเว็บ agent จึงอาจนำข้อความจากคลัง
   ไปเรียบเรียงเป็นคำถามได้ (ข้อจำกัดเดียวกับ CRM ด้านบน)
 
+### `knowledge_note` และ `/gpt/note` (กล่องรับโน้ต เขียนได้อย่างเดียว)
+
+ให้ AI ภายนอก (MCP client และ ChatGPT GPT Action) บันทึกโน้ตสั้น ๆ เข้าคลังความรู้ได้ โดยทำได้แค่สร้างไฟล์ใหม่ใน inbox
+แก้ไข ลบ หรืออ่านเอกสารอื่นไม่ได้ (API ปฏิเสธเอง)
+
+- `knowledge_note` (MCP) รับ `title`, `content`, `tags?` และส่ง `source = claude` เสมอ; `POST /gpt/note` รับ JSON
+  แบบเดียวกันและส่ง `source = chatgpt` (field อื่นนอกจากนี้ถูกปฏิเสธ จะส่ง `source` หรือ `path` เองไม่ได้)
+- ขอบเขต: `title` 1–200 ตัวอักษร ห้ามว่างหรือมีอักขระควบคุม; `content` ไม่เกิน 64 KiB (UTF-8); `tags` ไม่เกิน 10 ตัว
+  ตัวพิมพ์เล็ก a-z 0-9 และขีดคั่นเดียว
+- Worker ออก token เอง: RS256 อายุ 60 วินาที `scope=knowledge:inbox` ด้วยกุญแจแยก secret `KNOWLEDGE_INBOX_PRIVATE_KEY_PEM`
+  (ไม่ใช่กุญแจอ่าน) ฝั่ง API ต้องใส่ public key ของกุญแจนี้ใน `KNOWLEDGE_API_AUTH_INBOX_KEYS` กุญแจอ่านและเขียนใช้เรียก inbox ไม่ได้
+- ไม่เรียกใน JSON-RPC batch (`batch_not_allowed`) และไม่ทำงานเมื่อ `MCP_READONLY = "1"` (`read_only`)
+- **สถานะ: ปิดอยู่** ต้องมีทั้ง `KNOWLEDGE_API_ORIGIN` และ secret `KNOWLEDGE_INBOX_PRIVATE_KEY_PEM` ถึงจะทำงาน
+  ไม่ครบตอบ `not_configured` โดยไม่เรียก API `manage.py deploy` ส่งกุญแจนี้ขึ้น Worker เฉพาะตอนที่มีครบ
+  และลบ binding ออกเมื่อไม่มี
+
+### `/gpt/*` (GPT Action ของ ChatGPT)
+
+GPT Action ใช้ OpenAPI กับ API key ไม่ใช่ MCP จึงมี REST แยกที่ใช้ตัวตรวจสิทธิ์ของตัวเอง:
+
+- `GET /gpt/openapi.json` สาธารณะ (ไม่มี secret อยู่ในนั้น) เป็น OpenAPI 3.1 ของสองการทำงานข้างล่าง โดย server URL คือ `PUBLIC_ORIGIN`
+- `POST /gpt/note` บันทึกโน้ตเหมือน `knowledge_note` (source `chatgpt`) ตอบ `{status, space, path, version}`
+- `GET /gpt/search?q=&limit=` ค้นเฉพาะโฟลเดอร์ใน `GPT_READ_PREFIXES` (JSON list ของ `{"space","prefix"}` ไม่เกิน 5 รายการ
+  และ prefix ต้องลงท้ายด้วย `/`) ตอบเฉพาะ path, title และ snippet สั้น ๆ ไม่ส่งเอกสารทั้งฉบับ อ่านไม่เกิน 30 เอกสารต่อการค้น
+  `limit` 1–20 (ค่าเริ่ม 10) ค้นด้วย token อ่านเดิม
+- ตัวตรวจสิทธิ์แยก: bearer ต้องตรงกับ secret `GPT_TOKEN_SHA256` (Worker เก็บแค่ SHA-256 ของ `GPT_ACTION_TOKEN` ใน Infisical
+  `/mcp-hub`) เทียบแบบ constant-time token MCP ใช้กับ `/gpt/*` ไม่ได้ และ token GPT ใช้กับ `/mcp` ไม่ได้
+- host และ Origin ตรวจแบบเดียวกับ `/mcp`; ไม่มี token ตอบ 503 `not_configured`; ไม่มี path ที่ไม่รู้จัก ตอบ 404
+- **สถานะ: ปิดอยู่** `GPT_READ_PREFIXES = ""` ใน `wrangler.toml` และยังไม่มี `GPT_ACTION_TOKEN` ใน Infisical
+  `/gpt/note` ต้องมี inbox ด้านบน และ `/gpt/search` ต้องมี `KNOWLEDGE_API_ORIGIN` กับกุญแจอ่าน
+- วิธีเปิด (เจ้าของทำเอง): สร้าง `GPT_ACTION_TOKEN` ใน Infisical `/mcp-hub`; ใส่ public key ของ inbox ใน
+  `KNOWLEDGE_API_AUTH_INBOX_KEYS` ของ API และ deploy; ตั้ง `GPT_READ_PREFIXES` ใน `wrangler.toml` แล้ว `python3 manage.py deploy`;
+  ใน GPT builder ตั้ง Action เป็น API key (Bearer) ด้วยค่าเดียวกับ `GPT_ACTION_TOKEN` และ import OpenAPI จาก `/gpt/openapi.json`
+- ข้อจำกัด: การค้นอ่านทีละเอกสารผ่าน API จึงช้าเมื่อโฟลเดอร์ใหญ่ และผลค้นจำกัดที่ 30 เอกสารต่อครั้ง (`truncated` บอกเมื่อหยุดก่อนครบ)
+
 ## Tool hub
 
 Tool hub ทำให้ Claude/Codex บนเครื่องใดก็ได้หรือ cloud session เข้าถึง cell API
