@@ -230,7 +230,9 @@ class ConfigurationTests(unittest.TestCase):
         # The committed configuration ships with the tools off.
         self.assertFalse(manage.knowledge_enabled())
 
-    def test_inbox_key_is_forwarded_only_with_knowledge_on_and_never_the_reader_key(self):
+    def test_inbox_key_is_forwarded_only_with_knowledge_on_and_never_the_reader_key(
+        self,
+    ):
         found = {
             ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
             ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
@@ -255,16 +257,24 @@ class ConfigurationTests(unittest.TestCase):
             patch.object(manage, "knowledge_enabled", return_value=True),
         ):
             payload = manage.worker_secrets()
-        self.assertEqual(payload["KNOWLEDGE_INBOX_PRIVATE_KEY_PEM"], "unit-test-inbox-pem")
+        self.assertEqual(
+            payload["KNOWLEDGE_INBOX_PRIVATE_KEY_PEM"], "unit-test-inbox-pem"
+        )
         # The inbox key is its own secret: the reader key is still the reader's only.
-        self.assertEqual(payload["KNOWLEDGE_READER_PRIVATE_KEY_PEM"], "unit-test-reader-pem")
+        self.assertEqual(
+            payload["KNOWLEDGE_READER_PRIVATE_KEY_PEM"], "unit-test-reader-pem"
+        )
 
     def test_inbox_key_missing_keeps_the_inbox_off_without_an_error(self):
-        found = {("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
-                 ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
-                 ("KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"): "unit-test-subject"}
+        found = {
+            ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
+            ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"): "unit-test-reader-pem",
+            ("KNOWLEDGE_MCP_OWNER_SUBJECT", "/knowledge-mcp"): "unit-test-subject",
+        }
         with (
-            patch.object(manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))),
+            patch.object(
+                manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))
+            ),
             patch.object(manage, "knowledge_enabled", return_value=True),
         ):
             payload = manage.worker_secrets()
@@ -272,18 +282,30 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_gpt_action_token_is_forwarded_as_its_sha256_only(self):
         token = "unit-test-gpt-action-bearer"
-        found = {("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
-                 ("GPT_ACTION_TOKEN", "/mcp-hub"): token}
+        found = {
+            ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential",
+            ("GPT_ACTION_TOKEN", "/mcp-hub"): token,
+        }
         with (
-            patch.object(manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))),
+            patch.object(
+                manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))
+            ),
             patch.object(manage, "knowledge_enabled", return_value=False),
         ):
             payload = manage.worker_secrets()
-        self.assertEqual(payload["GPT_TOKEN_SHA256"], hashlib.sha256(token.encode()).hexdigest())
+        self.assertEqual(
+            payload["GPT_TOKEN_SHA256"], hashlib.sha256(token.encode()).hexdigest()
+        )
         self.assertNotIn(token, json.dumps(payload))
         self.assertNotIn("GPT_ACTION_TOKEN", payload)
         with (
-            patch.object(manage, "resolve", side_effect=lambda n, p, r=False: {("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential"}.get((n, p))),
+            patch.object(
+                manage,
+                "resolve",
+                side_effect=lambda n, p, r=False: {
+                    ("SOLO_MCP_REMOTE_TOKEN", "/mcp"): "unit-test-private-credential"
+                }.get((n, p)),
+            ),
             patch.object(manage, "knowledge_enabled", return_value=False),
         ):
             self.assertNotIn("GPT_TOKEN_SHA256", manage.worker_secrets())
@@ -301,15 +323,28 @@ class ConfigurationTests(unittest.TestCase):
             (Path(directory) / "node_modules/wrangler/bin/wrangler.js").write_text("")
             with (
                 patch.object(manage, "HERE", Path(directory)),
-                patch.object(manage, "resolve", side_effect=lambda n, p, r=False: found.get((n, p))),
-                patch.object(manage, "public_origin", return_value="https://mcp.example.com"),
+                patch.object(
+                    manage,
+                    "resolve",
+                    side_effect=lambda n, p, r=False: found.get((n, p)),
+                ),
+                patch.object(
+                    manage, "public_origin", return_value="https://mcp.example.com"
+                ),
                 patch.object(manage, "knowledge_enabled", return_value=False),
                 patch.object(manage, "fixed_command", side_effect=fake_command),
             ):
                 manage.deploy()
         deleted = [args[-1] for args in calls if args[-2:-1] == ["delete"]]
-        self.assertEqual(deleted, ["KNOWLEDGE_READER_PRIVATE_KEY_PEM", "KNOWLEDGE_OWNER_SUBJECT",
-                                   "KNOWLEDGE_INBOX_PRIVATE_KEY_PEM", "GPT_TOKEN_SHA256"])
+        self.assertEqual(
+            deleted,
+            [
+                "KNOWLEDGE_READER_PRIVATE_KEY_PEM",
+                "KNOWLEDGE_OWNER_SUBJECT",
+                "KNOWLEDGE_INBOX_PRIVATE_KEY_PEM",
+                "GPT_TOKEN_SHA256",
+            ],
+        )
         self.assertTrue(any(args[-2:] == ["secret", "bulk"] for args in calls))
 
     def test_wrangler_toml_keeps_public_origin_for_plain_deploys(self):
