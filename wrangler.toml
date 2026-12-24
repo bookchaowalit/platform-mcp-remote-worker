@@ -33,6 +33,14 @@ MCP_READONLY = ""
 # and manage.py deploy does not upload the reader key.
 KNOWLEDGE_API_ORIGIN = ""
 KNOWLEDGE_TOKEN_ISSUER = "https://solo-web-one.vercel.app"
+# Inbox (knowledge_note tool and POST /gpt/note) needs KNOWLEDGE_API_ORIGIN above and the secret
+# KNOWLEDGE_INBOX_PRIVATE_KEY_PEM (its public half is an inbox key on the API). Empty, or without
+# that secret, the tool and the route answer not_configured. Nothing here is switched on by default.
+# GPT Action (/gpt/*): its bearer is the secret GPT_TOKEN_SHA256 (the SHA-256 of GPT_ACTION_TOKEN, made
+# by manage.py deploy). /gpt/note needs the inbox above; /gpt/search also needs the reader key.
+# GPT_READ_PREFIXES: JSON list of {"space": "knowledge-base", "prefix": "goals/"} folders the GPT
+# search may read (at most 5, each ending with "/"). Empty = search answers not_configured.
+GPT_READ_PREFIXES = ""
 # Identity service client registered in identity-api IDENTITY_SERVICE_CLIENTS_JSON (2026-11-03).
 IDENTITY_CLIENT_ID = "mcp-hub"
 CELLS = '''{

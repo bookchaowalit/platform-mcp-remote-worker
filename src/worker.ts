@@ -28,6 +28,12 @@ export interface Env {
   /** The hub's own reader key and the owner subject it signs for (secrets). */
   KNOWLEDGE_READER_PRIVATE_KEY_PEM?: string;
   KNOWLEDGE_OWNER_SUBJECT?: string;
+  /** Inbox writer key (secret, never the reader key): signs knowledge:inbox tokens for knowledge_note and /gpt/note. */
+  KNOWLEDGE_INBOX_PRIVATE_KEY_PEM?: string;
+  /** SHA-256 (hex) of the GPT Action bearer (secret). /gpt/* answers 503 until it is set. */
+  GPT_TOKEN_SHA256?: string;
+  /** JSON list of {space, prefix} the GPT search may read (var; empty = search off). */
+  GPT_READ_PREFIXES?: string;
   SENTRY_DSN?: string;
 }
 
@@ -555,17 +561,22 @@ const KNOWLEDGE_PAGE_BYTES = 64 * 1024;
 // knowledge_get is refused inside a JSON-RPC batch, so two such reads never run at once.
 const KNOWLEDGE_DOCUMENT_READ_LIMIT = 12 * 1024 * 1024;
 const knowledgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-type KnowledgeConfig = { origin: string; issuer: string; subject: string; pem: string };
+// Each signing key has its own name and scope. The reader key only ever signs knowledge:read,
+// the inbox key only knowledge:inbox; neither can sign the other's scope (the API refuses it too).
+const READER_KEY = { name: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM', scope: 'knowledge:read' } as const;
+const INBOX_KEY = { name: 'KNOWLEDGE_INBOX_PRIVATE_KEY_PEM', scope: 'knowledge:inbox' } as const;
+type KnowledgeConfig = { origin: string; issuer: string; subject: string; pem: string; scope: string };
 
-function knowledgeConfig(env: Env): KnowledgeConfig | { missing: string } {
+function knowledgeConfig(env: Env, role: typeof READER_KEY | typeof INBOX_KEY = READER_KEY): KnowledgeConfig | { missing: string } {
   const origin = httpsOrigin(env.KNOWLEDGE_API_ORIGIN);
   if (!origin || !KNOWLEDGE_HOSTS.includes(new URL(origin).hostname)) return { missing: 'KNOWLEDGE_API_ORIGIN' };
   const issuer = httpsOrigin(env.KNOWLEDGE_TOKEN_ISSUER);
   if (!issuer) return { missing: 'KNOWLEDGE_TOKEN_ISSUER' };
   const subject = env.KNOWLEDGE_OWNER_SUBJECT ?? '';
   if (!KNOWLEDGE_SUBJECT.test(subject)) return { missing: 'KNOWLEDGE_OWNER_SUBJECT' };
-  if (!env.KNOWLEDGE_READER_PRIVATE_KEY_PEM) return { missing: 'KNOWLEDGE_READER_PRIVATE_KEY_PEM' };
-  return { origin, issuer, subject, pem: env.KNOWLEDGE_READER_PRIVATE_KEY_PEM };
+  const pem = env[role.name];
+  if (!pem) return { missing: role.name };
+  return { origin, issuer, subject, pem, scope: role.scope };
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -575,11 +586,11 @@ function base64Url(bytes: Uint8Array): string {
 }
 const jsonPart = (value: unknown) => base64Url(new TextEncoder().encode(JSON.stringify(value)));
 
-// Audience, scope and tenant are fixed here: no tool argument reaches the token.
+// Audience and tenant are fixed here, and the scope comes only from the key's role: no tool argument reaches the token.
 async function knowledgeToken(config: KnowledgeConfig, key: CryptoKey): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const unsigned = `${jsonPart({ alg: 'RS256', typ: 'JWT' })}.${jsonPart({ iss: config.issuer, aud: 'knowledge-api', sub: config.subject, tenant_id: 'owner',
-    scope: 'knowledge:read', iat: now, nbf: now, exp: now + KNOWLEDGE_TOKEN_SECONDS, jti: crypto.randomUUID() })}`;
+    scope: config.scope, iat: now, nbf: now, exp: now + KNOWLEDGE_TOKEN_SECONDS, jti: crypto.randomUUID() })}`;
   const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
   return `${unsigned}.${base64Url(new Uint8Array(signature))}`;
 }
@@ -663,6 +674,270 @@ function registerKnowledgeTools(server: McpServer, env: Env, fetcher: Fetcher, s
     ? await knowledgeRead('knowledge_get', '/api/v1/store/document', query, env, fetcher, secrets, data => documentPage(data, offset), KNOWLEDGE_DOCUMENT_READ_LIMIT)
     // A whole document is held in memory before it is paged: one at a time.
     : { tool: 'knowledge_get', status: 'batch_not_allowed' }));
+}
+
+// --- Inbox: append-only notes (platform-knowledge-api POST /api/v1/store/inbox) ---------------
+// knowledge_note (MCP) and POST /gpt/note (GPT Action) add one private note to the owner's inbox.
+// The API can create that file and nothing else: an inbox token cannot update, delete or read.
+const INBOX_PATH = '/api/v1/store/inbox';
+const INBOX_CONTENT_BYTES = 64 * 1024;
+const INBOX_RESPONSE_LIMIT = 16 * 1024;
+const TAG_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const noteShape = {
+  title: z.string().min(1).max(200).describe('หัวข้อของโน้ต (1–200 ตัวอักษร)'),
+  content: z.string().min(1).describe('เนื้อหาโน้ต เป็นข้อความ (ไม่เกิน 64 KiB)'),
+  tags: z.array(z.string().min(1).max(40).regex(TAG_SLUG)).max(10).optional().describe('แท็กไม่เกิน 10 ตัว: ตัวพิมพ์เล็ก a-z 0-9 และขีดคั่น'),
+};
+const noteSchema = z.object(noteShape).strict();
+type NoteInput = z.infer<typeof noteSchema>;
+const noteAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+
+// The rules the schema cannot express: a blank or control-character title, and the 64 KiB UTF-8 limit.
+function noteProblem(note: NoteInput): string | null {
+  if (!note.title.trim() || /[\x00-\x1f\x7f]/.test(note.title)) return 'title';
+  if (new TextEncoder().encode(note.content).byteLength > INBOX_CONTENT_BYTES) return 'content';
+  return null;
+}
+
+// One create-only POST. The source is fixed by the caller (claude or chatgpt), never by the note.
+async function inboxWrite(env: Env, fetcher: Fetcher, source: 'claude' | 'chatgpt', note: NoteInput): Promise<Result> {
+  if (readOnly(env)) return { status: 'read_only' };
+  const config = knowledgeConfig(env, INBOX_KEY);
+  if ('missing' in config) return { status: 'not_configured', missing: config.missing };
+  const key = await signingKey(config.pem);
+  if (!key) return { status: 'not_configured', invalid: INBOX_KEY.name };
+  const problem = noteProblem(note);
+  if (problem) return { status: 'invalid_request', reason: `${problem}_invalid` };
+  const body = JSON.stringify({ source, title: note.title, content: note.content, ...(note.tags ? { tags: note.tags } : {}) });
+  let signal: AbortSignal | undefined;
+  try {
+    return await withDeadline(async deadline => {
+      signal = deadline;
+      const token = await knowledgeToken(config, key);
+      const response = await fetcher(new URL(config.origin + INBOX_PATH), {
+        method: 'POST', redirect: 'manual', signal: deadline, body,
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      });
+      if (response.status !== 201) {
+        await response.body?.cancel();
+        return { status: response.ok ? 'invalid_response' : 'http_error', http_status: response.status };
+      }
+      if (!contentIsJson(response)) {
+        await response.body?.cancel();
+        return { status: 'invalid_response' };
+      }
+      const data: unknown = JSON.parse(await boundedText(response.body, INBOX_RESPONSE_LIMIT));
+      // Only the three fields the API promises; the rest of the answer is not passed on.
+      if (!isObject(data) || typeof data.space !== 'string' || typeof data.path !== 'string' || typeof data.version !== 'number') return { status: 'invalid_response' };
+      return { status: 'ok', space: data.space, path: data.path, version: data.version };
+    });
+  } catch (error) {
+    return { status: error instanceof SyntaxError ? 'invalid_response' : String(failure('knowledge_note', error, signal).status) };
+  }
+}
+
+function registerNoteTool(server: McpServer, env: Env, fetcher: Fetcher, alone: boolean): void {
+  server.registerTool('knowledge_note', {
+    description: 'บันทึกโน้ตสั้น ๆ ลงกล่องรับของคลังความรู้ (inbox) เป็นไฟล์ใหม่ที่แก้ไขหรือลบไม่ได้ (source = claude); อ่านหรือแก้เอกสารอื่นไม่ได้; เรียกใน batch ไม่ได้',
+    inputSchema: noteShape, annotations: noteAnnotations,
+  }, async input => {
+    // Not in a JSON-RPC batch: a batch could fan one request out into many writes.
+    if (!alone) return toolResult({ tool: 'knowledge_note', status: 'batch_not_allowed' });
+    return toolResult({ tool: 'knowledge_note', ...(await inboxWrite(env, fetcher, 'claude', input)) });
+  });
+}
+
+// --- GPT Action (REST under /gpt/*) -----------------------------------------------------------
+// A custom GPT's Action speaks OpenAPI with a bearer, not MCP. It gets the same inbox write
+// (POST /gpt/note, source chatgpt) and a read-only search over the folders in GPT_READ_PREFIXES
+// (GET /gpt/search). Its bearer (GPT_TOKEN_SHA256) opens /gpt/* only; the MCP token opens /mcp only.
+const GPT_SEARCH_LIMIT = 20;
+const GPT_SEARCH_QUERY = 120;
+const GPT_SEARCH_DOCS = 30; // most documents one search reads (memory and subrequests)
+const GPT_LIST_LIMIT = 200;
+const GPT_DOCUMENT_BYTES = 512 * 1024; // one document read by a search
+const GPT_SNIPPET = 240;
+const GPT_PREFIX = /^[A-Za-z0-9_][A-Za-z0-9_.\/-]{0,499}\/$/;
+
+export function gptReadPrefixes(env: Env): { entries: { space: string; prefix: string }[]; config: 'ok' | 'missing' | 'invalid' } {
+  const raw = env.GPT_READ_PREFIXES?.trim() ?? '';
+  if (!raw) return { entries: [], config: 'missing' };
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return { entries: [], config: 'invalid' }; }
+  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 5) return { entries: [], config: 'invalid' };
+  const entries: { space: string; prefix: string }[] = [];
+  for (const item of parsed) {
+    // A folder ends with "/", so "goals/" never matches "goals-old/"; no "..", "." or "//" segments.
+    if (!isObject(item) || Object.keys(item).some(key => key !== 'space' && key !== 'prefix') ||
+        typeof item.space !== 'string' || typeof item.prefix !== 'string' ||
+        !(KNOWLEDGE_SPACES as readonly string[]).includes(item.space) || !GPT_PREFIX.test(item.prefix) ||
+        item.prefix.includes('//') || item.prefix.split('/').some(segment => segment === '..' || segment === '.')) return { entries: [], config: 'invalid' };
+    entries.push({ space: item.space, prefix: item.prefix });
+  }
+  return { entries, config: 'ok' };
+}
+
+// The title of a note: its frontmatter title (a JSON string), else the first heading, else the file name.
+function titleOf(text: string, path: string): string {
+  const front = /^---\n([\s\S]*?)\n---/.exec(text)?.[1];
+  const line = front ? /^title:[ \t]*(.+)$/m.exec(front)?.[1]?.trim() : undefined;
+  if (line) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed === 'string') return parsed.slice(0, 200);
+    } catch { /* a plain YAML value: used as written */ }
+    return line.slice(0, 200);
+  }
+  const heading = /^# (.+)$/m.exec(text)?.[1];
+  return (heading ?? path.split('/').pop() ?? path).trim().slice(0, 200);
+}
+
+// Lists each allowed folder (the store filters by prefix on the server), reads at most
+// GPT_SEARCH_DOCS documents, and returns only path, title and a short snippet, never a document.
+async function gptSearch(q: string, limit: number, env: Env, fetcher: Fetcher, secrets: string[]): Promise<Result> {
+  const { entries, config } = gptReadPrefixes(env);
+  if (config !== 'ok') return config === 'missing' ? { status: 'not_configured', missing: 'GPT_READ_PREFIXES' } : { status: 'not_configured', invalid: 'GPT_READ_PREFIXES' };
+  const needle = q.toLowerCase();
+  const results: Result[] = [];
+  let examined = 0;
+  let skipped = 0;
+  let truncated = false;
+  scan: for (const { space, prefix } of entries) {
+    const listed = await knowledgeRead('gpt_search', '/api/v1/store/documents', { space, prefix, limit: GPT_LIST_LIMIT, offset: 0 }, env, fetcher, secrets, data => ({ data }));
+    if (listed.status !== 'ok') return { status: listed.status, ...(listed.http_status === undefined ? {} : { http_status: listed.http_status }), ...(listed.missing === undefined ? {} : { missing: listed.missing }) };
+    const documents = isObject(listed.data) && Array.isArray(listed.data.documents) ? listed.data.documents : undefined;
+    if (!documents) return { status: 'invalid_response' };
+    for (const meta of documents) {
+      if (results.length >= limit) break scan;
+      const path = isObject(meta) && typeof meta.path === 'string' ? meta.path : '';
+      if (!path.startsWith(prefix)) { skipped++; continue; }
+      if (examined >= GPT_SEARCH_DOCS) { truncated = true; break scan; }
+      examined++;
+      const read = await knowledgeRead('gpt_search', '/api/v1/store/document', { space, path }, env, fetcher, secrets, data => ({ data }), GPT_DOCUMENT_BYTES);
+      const document = read.status === 'ok' && isObject(read.data) && isObject(read.data.document) ? read.data.document : undefined;
+      if (!document || typeof document.content !== 'string') { skipped++; continue; }
+      const text = document.content;
+      // The snippet and the match come from the body only: the frontmatter (status, received_at) is not text to show.
+      const body = text.replace(/^---\n[\s\S]*?\n---\n*/, '');
+      const at = body.toLowerCase().indexOf(needle);
+      const title = titleOf(text, path);
+      if (at < 0 && !title.toLowerCase().includes(needle)) continue;
+      const start = at < 0 ? 0 : Math.max(0, at - 80);
+      const snippet = body.slice(start, start + GPT_SNIPPET).replace(/\s+/g, ' ').trim();
+      results.push({ space, path, title: scrubText(title, secrets), snippet: scrubText(snippet, secrets) });
+    }
+  }
+  return { status: 'ok', query: q, results, examined, skipped, truncated };
+}
+
+// Constant-time check of "Authorization: Bearer <token>" against a SHA-256 hex digest.
+async function bearerMatches(request: Request, expectedSha256: string | undefined): Promise<boolean> {
+  const header = request.headers.get('authorization') ?? '';
+  if (!/^Bearer [\x21-\x7E]{16,4096}$/.test(header) || !/^[a-f0-9]{64}$/i.test(expectedSha256 ?? '')) return false;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(header.slice(7)));
+  const actual = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const expected = expectedSha256!.toLowerCase();
+  let difference = 0;
+  for (let index = 0; index < 64; index++) difference |= actual.charCodeAt(index) ^ expected.charCodeAt(index);
+  return difference === 0;
+}
+
+// The OpenAPI 3.1 document a custom GPT imports. Only the server URL varies (PUBLIC_ORIGIN).
+export function gptOpenApi(origin: string): Record<string, unknown> {
+  const security = [{ bearerAuth: [] }];
+  const error = (description: string) => ({ description, content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' } } } } } });
+  return {
+    openapi: '3.1.0',
+    info: { title: 'Solo Empire notes', version: '1.0.0', description: 'Save a short note to the owner inbox, and search the folders the owner allowed.' },
+    servers: [{ url: origin }],
+    paths: {
+      '/gpt/note': { post: {
+        operationId: 'saveNote', summary: 'Save a short note to the owner inbox (a new private file; cannot be edited or deleted here)', security,
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/NoteInput' } } } },
+        responses: {
+          '200': { description: 'Saved', content: { 'application/json': { schema: { type: 'object', properties: { status: { type: 'string' }, space: { type: 'string' }, path: { type: 'string' }, version: { type: 'integer' } } } } } },
+          '400': error('The note does not match the contract'), '401': error('Missing or wrong bearer'), '503': error('Not configured'),
+        },
+      } },
+      '/gpt/search': { get: {
+        operationId: 'searchNotes', summary: 'Search the folders the owner allowed (read only): returns path, title and a short snippet', security,
+        parameters: [
+          { name: 'q', in: 'query', required: true, schema: { type: 'string', minLength: 1, maxLength: GPT_SEARCH_QUERY }, description: 'Words to find (case-insensitive)' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: GPT_SEARCH_LIMIT, default: 10 } },
+        ],
+        responses: {
+          '200': { description: 'Matches', content: { 'application/json': { schema: { $ref: '#/components/schemas/SearchResults' } } } },
+          '400': error('Bad query or limit'), '401': error('Missing or wrong bearer'), '503': error('Not configured'),
+        },
+      } },
+    },
+    components: {
+      securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
+      schemas: {
+        NoteInput: { type: 'object', additionalProperties: false, required: ['title', 'content'], properties: {
+          title: { type: 'string', minLength: 1, maxLength: 200, description: 'Short title' },
+          content: { type: 'string', minLength: 1, description: 'Note text, up to 64 KiB' },
+          tags: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 40, pattern: '^[a-z0-9]+(-[a-z0-9]+)*$' }, description: 'Optional lower-case tags' },
+        } },
+        SearchResults: { type: 'object', properties: {
+          status: { type: 'string' }, query: { type: 'string' }, examined: { type: 'integer' }, skipped: { type: 'integer' }, truncated: { type: 'boolean' },
+          results: { type: 'array', items: { type: 'object', properties: { space: { type: 'string' }, path: { type: 'string' }, title: { type: 'string' }, snippet: { type: 'string' } } } },
+        } },
+      },
+    },
+  };
+}
+
+const gptStatuses: Record<string, number> = { ok: 200, read_only: 403, not_configured: 503, invalid_request: 400, timeout: 504 };
+function gptJson(status: number, payload: unknown): Response {
+  return Response.json(payload, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+}
+
+async function handleGpt(request: Request, env: Env, fetcher: Fetcher): Promise<Response> {
+  const url = new URL(request.url);
+  const publicOrigin = httpsOrigin(env.PUBLIC_ORIGIN);
+  if (!publicOrigin) return jsonError(503, 'not_configured');
+  if (url.origin !== publicOrigin || (request.headers.has('host') && request.headers.get('host') !== new URL(publicOrigin).host)) return jsonError(403, 'forbidden');
+  const origin = request.headers.get('origin');
+  const allowed = (env.ALLOWED_ORIGINS ?? '').split(',').map(value => httpsOrigin(value.trim())).filter(Boolean);
+  if (origin !== null && (!httpsOrigin(origin) || !allowed.includes(origin))) return jsonError(403, 'forbidden');
+  // The schema is public: it names no secret, only the server URL.
+  if (url.pathname === '/gpt/openapi.json') {
+    return request.method === 'GET' ? gptJson(200, gptOpenApi(publicOrigin)) : jsonError(405, 'method_not_allowed');
+  }
+  if (url.pathname !== '/gpt/note' && url.pathname !== '/gpt/search') return jsonError(404, 'not_found');
+  if (!/^[a-f0-9]{64}$/i.test(env.GPT_TOKEN_SHA256 ?? '')) return jsonError(503, 'not_configured');
+  if (!(await bearerMatches(request, env.GPT_TOKEN_SHA256))) return jsonError(401, 'unauthorized');
+  if (url.pathname === '/gpt/note') {
+    if (request.method !== 'POST') return jsonError(405, 'method_not_allowed');
+    if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return jsonError(415, 'unsupported_media_type');
+    let parsed: unknown;
+    try { parsed = JSON.parse(await boundedText(request.body, INPUT_LIMIT)); }
+    catch (error) { return jsonError(error instanceof BodyLimitError ? 413 : 400, error instanceof BodyLimitError ? 'body_too_large' : 'invalid_json'); }
+    const note = noteSchema.safeParse(parsed);
+    if (!note.success) return jsonError(400, 'invalid_body');
+    return gptResult(await inboxWrite(env, fetcher, 'chatgpt', note.data));
+  }
+  if (request.method !== 'GET') return jsonError(405, 'method_not_allowed');
+  const queries = url.searchParams.getAll('q');
+  const q = (queries[0] ?? '').trim();
+  if (queries.length !== 1 || !q || q.length > GPT_SEARCH_QUERY) return jsonError(400, 'invalid_query');
+  const limits = url.searchParams.getAll('limit');
+  if (limits.length > 1 || (limits.length === 1 && !/^\d{1,2}$/.test(limits[0]))) return jsonError(400, 'invalid_limit');
+  const limit = limits.length === 1 ? Number(limits[0]) : 10;
+  if (limit < 1 || limit > GPT_SEARCH_LIMIT) return jsonError(400, 'invalid_limit');
+  return gptResult(await gptSearch(q, limit, env, fetcher, secretValues(env)));
+}
+
+function gptResult(result: Result): Response {
+  return gptJson(gptStatuses[String(result.status)] ?? 502, result);
+}
+
+// Values the output must never show: every credential the Worker holds.
+function secretValues(env: Env): string[] {
+  return [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN,
+    env.KNOWLEDGE_READER_PRIVATE_KEY_PEM, env.KNOWLEDGE_INBOX_PRIVATE_KEY_PEM, env.AI_API_READ_TOKEN, env.AGENCY_CRM_TOKEN, env.INCOME_CRM_TOKEN]
+    .filter((value): value is string => Boolean(value));
 }
 
 // ask_ai_answer: the gateway's web-grounded answer (SPEC-006 of platform-ai-gateway-api).
@@ -762,7 +1037,7 @@ function toolResult(result: Result) {
 function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
   const server = new McpServer({ name: 'solo-empire-mcp-remote', version: '1.0.0' });
   const configured = services(env);
-  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, env.KNOWLEDGE_READER_PRIVATE_KEY_PEM, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
+  const secrets = secretValues(env);
   server.registerTool('list_remote_services', {
     description: 'แสดงบริการ API ที่ตั้งค่าไว้ โดยไม่เปิดเผย token; การตั้งค่าไม่ยืนยันว่าบริการออนไลน์', inputSchema: {}, annotations,
   }, async () => toolResult({ services: configured.map(service => ({ id: service.id, origin: service.origin, origin_configured: Boolean(service.origin), read_token_configured: Boolean(service.token), availability: 'not_checked' })) }));
@@ -775,6 +1050,7 @@ function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
   }, async () => toolResult(await upstream(service, true, fetcher, secrets)));
   registerCellTools(server, env, fetcher, secrets);
   registerKnowledgeTools(server, env, fetcher, secrets, alone);
+  registerNoteTool(server, env, fetcher, alone);
   registerAnswerTool(server, env, fetcher, secrets, alone);
   return server;
 }
@@ -783,15 +1059,9 @@ function jsonError(status: number, message: string): Response {
   return Response.json({ error: message }, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 }
 function authConfigured(env: Env): boolean { return /^[a-f0-9]{64}$/i.test(env.MCP_TOKEN_SHA256 ?? ''); }
+// /mcp accepts only the MCP token; /gpt/* accepts only the GPT token (see handleGpt).
 async function authorized(request: Request, env: Env): Promise<boolean> {
-  const header = request.headers.get('authorization') ?? '';
-  if (!/^Bearer [\x21-\x7E]{16,4096}$/.test(header)) return false;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(header.slice(7)));
-  const actual = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  const expected = env.MCP_TOKEN_SHA256!.toLowerCase();
-  let difference = 0;
-  for (let index = 0; index < 64; index++) difference |= actual.charCodeAt(index) ^ expected.charCodeAt(index);
-  return difference === 0;
+  return bearerMatches(request, env.MCP_TOKEN_SHA256);
 }
 
 // A fresh SDK server/transport for every request avoids isolate or laptop state.
@@ -800,6 +1070,7 @@ export async function handleRequest(request: Request, env: Env, fetcher: Fetcher
   if (url.pathname === '/healthz' && request.method === 'GET') {
     return authConfigured(env) && httpsOrigin(env.PUBLIC_ORIGIN) ? Response.json({ status: 'ok' }, { headers: { 'Cache-Control': 'no-store' } }) : jsonError(503, 'not_configured');
   }
+  if (url.pathname.startsWith('/gpt/')) return handleGpt(request, env, fetcher);
   if (url.pathname !== '/mcp') return jsonError(404, 'not_found');
   if (!authConfigured(env)) return jsonError(503, 'not_configured');
   const publicOrigin = httpsOrigin(env.PUBLIC_ORIGIN);
