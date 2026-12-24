@@ -199,6 +199,10 @@ def knowledge_enabled() -> bool:
 def worker_secrets() -> dict[str, str]:
     token = resolve("SOLO_MCP_REMOTE_TOKEN", "/mcp", True)
     values = {"MCP_TOKEN_SHA256": hashlib.sha256((token or "").encode()).hexdigest()}
+    # A second bearer for a client that may only read (optional: no key in Infisical, no such client).
+    reader = resolve("SOLO_MCP_REMOTE_READER_TOKEN", "/mcp")
+    if reader and reader != token:
+        values["MCP_READER_TOKEN_SHA256"] = hashlib.sha256(reader.encode()).hexdigest()
     for binding, key, path in (
         ("AI_API_READ_TOKEN", "AI_GATEWAY_API_READ_TOKEN", "/ai-gateway"),
         # Gateway token with scope ai:search for the ask_ai_answer tool (SPEC-006 web answers).
