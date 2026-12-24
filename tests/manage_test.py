@@ -117,7 +117,7 @@ class ConfigurationTests(unittest.TestCase):
                 return manage.worker_secrets()["MCP_READER_TOKEN_SHA256"]
 
         self.assertRegex(payload("unit-test-reader"), r"^[a-f0-9]{64}$")
-        self.assertEqual(payload(None), "off")
+        self.assertEqual(payload(None), "no-read-only-client-is-configured")
         with self.assertRaisesRegex(RuntimeError, "reader_token_is_the_main_token"):
             payload("unit-test-main")
 

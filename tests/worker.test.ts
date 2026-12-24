@@ -289,7 +289,7 @@ test('the reader bearer only reads, and only when its hash is set', async () => 
     params: { name: 'call_cell', arguments: { cell: 'goals', method, path: '/v1/goals', ...(method === 'GET' ? {} : { body: { title: 'x' } }) } } },
     { Authorization: `Bearer ${bearer}` }), config, upstream);
   const status = async (response: Response) => ((await response.json()) as { result: { structuredContent: { status: string } } }).result.structuredContent.status;
-  for (const unset of [undefined, '', 'off', 'not-a-hash']) assert.equal((await ask('GET', { ...hub, MCP_READER_TOKEN_SHA256: unset })).status, 401);
+  for (const unset of [undefined, '', 'no-read-only-client-is-configured', 'not-a-hash']) assert.equal((await ask('GET', { ...hub, MCP_READER_TOKEN_SHA256: unset })).status, 401);
   const config = { ...hub, MCP_READER_TOKEN_SHA256: hash };
   for (const method of ['POST', 'PATCH', 'PUT']) assert.equal(await status(await ask(method, config)), 'read_only');
   assert.equal(seen.length, 0);

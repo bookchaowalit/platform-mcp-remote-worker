@@ -184,6 +184,8 @@ def bootstrap() -> None:
     )
 
 
+# Long on purpose: the worker hides its secrets' values in every answer, and a word like "off" is in "offers".
+NO_READER = "no-read-only-client-is-configured"
 KNOWLEDGE_BINDINGS = ("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "KNOWLEDGE_OWNER_SUBJECT")
 
 
@@ -204,10 +206,10 @@ def worker_secrets() -> dict[str, str]:
     if reader and reader == token:
         # The worker would give that client full access: stop instead.
         raise RuntimeError("reader_token_is_the_main_token")
-    # Always sent: an upload only adds, so a key taken out of Infisical would stay valid. "off" is no
+    # Always sent: an upload only adds, so a key taken out of Infisical would stay valid. NO_READER is no
     # hash, which the worker reads as "no such client".
     values["MCP_READER_TOKEN_SHA256"] = (
-        hashlib.sha256(reader.encode()).hexdigest() if reader else "off"
+        hashlib.sha256(reader.encode()).hexdigest() if reader else NO_READER
     )
     for binding, key, path in (
         ("AI_API_READ_TOKEN", "AI_GATEWAY_API_READ_TOKEN", "/ai-gateway"),
