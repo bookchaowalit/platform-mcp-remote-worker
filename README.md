@@ -160,7 +160,7 @@ secret/env var ของ environment นั้น แล้วใช้คำส
   token/authorization ถูกแทนด้วย `[redacted]` และ error ของ fetch ไม่ถูกส่งต่อ
 - `MCP_READONLY = "1"` ใน `[vars]` จำกัด `call_cell` ให้ GET อย่างเดียว
 - secret `MCP_READER_TOKEN_SHA256` (ไม่ตั้งก็ได้) คือ SHA-256 ของกุญแจตัวที่สองที่อ่านได้อย่างเดียว ใช้กับแอปที่ไม่ควรเขียนข้อมูล:
-  ทุกคำขอด้วยกุญแจนี้ทำงานเหมือนเปิด `MCP_READONLY` ส่วนกุญแจหลักไม่เปลี่ยน ลบ secret นี้เพื่อปิดกุญแจ
+  ทุกคำขอด้วยกุญแจนี้ทำงานเหมือนเปิด `MCP_READONLY` ส่วนกุญแจหลักไม่เปลี่ยน ปิดกุญแจ: เอา `SOLO_MCP_REMOTE_READER_TOKEN` ออกจาก Infisical แล้ว `manage.py deploy` (ส่งค่า `off` ไปทับ) หรือลบ secret นี้
 - ถ้ายังไม่มี `EMPIRE_OWNER_MCP_TOKEN` (ก่อน rotation job รอบแรก) `call_cell`
   ตอบ `not_configured` โดยไม่เรียก cell; `describe_cell` ยังใช้ได้เพราะ
   `/openapi.json` เป็นสาธารณะ

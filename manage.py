@@ -201,8 +201,14 @@ def worker_secrets() -> dict[str, str]:
     values = {"MCP_TOKEN_SHA256": hashlib.sha256((token or "").encode()).hexdigest()}
     # A second bearer for a client that may only read (optional: no key in Infisical, no such client).
     reader = resolve("SOLO_MCP_REMOTE_READER_TOKEN", "/mcp")
-    if reader and reader != token:
-        values["MCP_READER_TOKEN_SHA256"] = hashlib.sha256(reader.encode()).hexdigest()
+    if reader and reader == token:
+        # The worker would give that client full access: stop instead.
+        raise RuntimeError("reader_token_is_the_main_token")
+    # Always sent: an upload only adds, so a key taken out of Infisical would stay valid. "off" is no
+    # hash, which the worker reads as "no such client".
+    values["MCP_READER_TOKEN_SHA256"] = (
+        hashlib.sha256(reader.encode()).hexdigest() if reader else "off"
+    )
     for binding, key, path in (
         ("AI_API_READ_TOKEN", "AI_GATEWAY_API_READ_TOKEN", "/ai-gateway"),
         # Gateway token with scope ai:search for the ask_ai_answer tool (SPEC-006 web answers).
