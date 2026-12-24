@@ -7,6 +7,8 @@ import { IdentityError, ServiceTokenClient, importRsaPrivateKey } from '@empire/
 
 export interface Env {
   MCP_TOKEN_SHA256?: string;
+  /** SHA-256 of a second bearer that only reads: its calls run as if MCP_READONLY were on. Unset = no such client. */
+  MCP_READER_TOKEN_SHA256?: string;
   PUBLIC_ORIGIN?: string;
   ALLOWED_ORIGINS?: string;
   AI_API_ORIGIN?: string;
@@ -762,7 +764,7 @@ function toolResult(result: Result) {
 function serverFor(env: Env, fetcher: Fetcher, alone = true): McpServer {
   const server = new McpServer({ name: 'solo-empire-mcp-remote', version: '1.0.0' });
   const configured = services(env);
-  const secrets = [env.MCP_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, env.KNOWLEDGE_READER_PRIVATE_KEY_PEM, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
+  const secrets = [env.MCP_TOKEN_SHA256, env.MCP_READER_TOKEN_SHA256, env.EMPIRE_OWNER_MCP_TOKEN, env.IDENTITY_CLIENT_PRIVATE_KEY_PEM, env.AI_API_SEARCH_TOKEN, env.KNOWLEDGE_READER_PRIVATE_KEY_PEM, ...configured.map(service => service.token)].filter((value): value is string => Boolean(value));
   server.registerTool('list_remote_services', {
     description: 'แสดงบริการ API ที่ตั้งค่าไว้ โดยไม่เปิดเผย token; การตั้งค่าไม่ยืนยันว่าบริการออนไลน์', inputSchema: {}, annotations,
   }, async () => toolResult({ services: configured.map(service => ({ id: service.id, origin: service.origin, origin_configured: Boolean(service.origin), read_token_configured: Boolean(service.token), availability: 'not_checked' })) }));
@@ -783,15 +785,20 @@ function jsonError(status: number, message: string): Response {
   return Response.json({ error: message }, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 }
 function authConfigured(env: Env): boolean { return /^[a-f0-9]{64}$/i.test(env.MCP_TOKEN_SHA256 ?? ''); }
-async function authorized(request: Request, env: Env): Promise<boolean> {
-  const header = request.headers.get('authorization') ?? '';
-  if (!/^Bearer [\x21-\x7E]{16,4096}$/.test(header)) return false;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(header.slice(7)));
-  const actual = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  const expected = env.MCP_TOKEN_SHA256!.toLowerCase();
+function sameDigest(actual: string, expected: string): boolean {
   let difference = 0;
   for (let index = 0; index < 64; index++) difference |= actual.charCodeAt(index) ^ expected.charCodeAt(index);
   return difference === 0;
+}
+/** Which client the bearer belongs to; the full one wins when both hashes are the same. */
+async function authorized(request: Request, env: Env): Promise<'full' | 'reader' | null> {
+  const header = request.headers.get('authorization') ?? '';
+  if (!/^Bearer [\x21-\x7E]{16,4096}$/.test(header)) return null;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(header.slice(7)));
+  const actual = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const reader = env.MCP_READER_TOKEN_SHA256 ?? '';
+  if (sameDigest(actual, env.MCP_TOKEN_SHA256!.toLowerCase())) return 'full';
+  return /^[a-f0-9]{64}$/i.test(reader) && sameDigest(actual, reader.toLowerCase()) ? 'reader' : null;
 }
 
 // A fresh SDK server/transport for every request avoids isolate or laptop state.
@@ -808,13 +815,14 @@ export async function handleRequest(request: Request, env: Env, fetcher: Fetcher
   const origin = request.headers.get('origin');
   const allowed = (env.ALLOWED_ORIGINS ?? '').split(',').map(value => httpsOrigin(value.trim())).filter(Boolean);
   if (origin !== null && (!httpsOrigin(origin) || !allowed.includes(origin))) return jsonError(403, 'forbidden');
-  if (!(await authorized(request, env))) return jsonError(401, 'unauthorized');
+  const client = await authorized(request, env);
+  if (!client) return jsonError(401, 'unauthorized');
   if (request.method !== 'POST') return jsonError(405, 'method_not_allowed');
   if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return jsonError(415, 'unsupported_media_type');
   let parsedBody: unknown;
   try { parsedBody = JSON.parse(await boundedText(request.body, INPUT_LIMIT)); }
   catch (error) { return jsonError(error instanceof BodyLimitError ? 413 : 400, error instanceof BodyLimitError ? 'body_too_large' : 'invalid_json'); }
-  const server = serverFor(env, fetcher, !(Array.isArray(parsedBody) && parsedBody.length > 1));
+  const server = serverFor(client === 'reader' ? { ...env, MCP_READONLY: '1' } : env, fetcher, !(Array.isArray(parsedBody) && parsedBody.length > 1));
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try {
     await server.connect(transport);

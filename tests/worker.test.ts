@@ -281,6 +281,24 @@ test('method allowlist has no DELETE and MCP_READONLY limits calls to GET', asyn
   assert.equal(seen.length, 1);
 });
 
+test('the reader bearer only reads, and only when its hash is set', async () => {
+  const { seen, upstream } = recorder();
+  const reader = 'local-test-reader-with-sufficient-entropy';
+  const hash = createHash('sha256').update(reader).digest('hex');
+  const ask = (method: string, config: Env, bearer = reader) => handleRequest(request({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'call_cell', arguments: { cell: 'goals', method, path: '/v1/goals', ...(method === 'GET' ? {} : { body: { title: 'x' } }) } } },
+    { Authorization: `Bearer ${bearer}` }), config, upstream);
+  const status = async (response: Response) => ((await response.json()) as { result: { structuredContent: { status: string } } }).result.structuredContent.status;
+  for (const unset of [undefined, '', 'no-read-only-client-is-configured', 'not-a-hash']) assert.equal((await ask('GET', { ...hub, MCP_READER_TOKEN_SHA256: unset })).status, 401);
+  const config = { ...hub, MCP_READER_TOKEN_SHA256: hash };
+  for (const method of ['POST', 'PATCH', 'PUT']) assert.equal(await status(await ask(method, config)), 'read_only');
+  assert.equal(seen.length, 0);
+  assert.equal(await status(await ask('GET', config)), 'ok');
+  assert.equal(await status(await ask('POST', config, token)), 'ok');  // the full bearer keeps its rights
+  assert.equal((await ask('GET', config, 'some-other-bearer-of-enough-length')).status, 401);
+  assert.equal((await ask('GET', { ...config, MCP_TOKEN_SHA256: undefined })).status, 503);
+});
+
 test('missing EMPIRE_OWNER_MCP_TOKEN answers not_configured without calling the cell', async () => {
   const { seen, upstream } = recorder();
   for (const method of ['GET', 'POST']) {

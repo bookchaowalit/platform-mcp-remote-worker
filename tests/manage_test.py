@@ -70,7 +70,7 @@ class ConfigurationTests(unittest.TestCase):
             payload = manage.worker_secrets()
         self.assertEqual(len(payload["MCP_TOKEN_SHA256"]), 64)
         self.assertNotIn("unit-test-private-credential", json.dumps(payload))
-        self.assertEqual(set(payload), {"MCP_TOKEN_SHA256"})
+        self.assertEqual(set(payload), {"MCP_TOKEN_SHA256", "MCP_READER_TOKEN_SHA256"})
 
     def test_owner_mcp_token_is_forwarded_only_when_infisical_has_it(self):
         requested = []
@@ -96,6 +96,7 @@ class ConfigurationTests(unittest.TestCase):
             set(payload),
             {
                 "MCP_TOKEN_SHA256",
+                "MCP_READER_TOKEN_SHA256",
                 "EMPIRE_OWNER_MCP_TOKEN",
                 "AGENCY_CRM_TOKEN",
                 "INCOME_CRM_TOKEN",
@@ -103,6 +104,22 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertNotIn(("CRM_API_TOKEN", "/crm"), requested)
         self.assertNotIn(("CRM_API_TOKEN", "/income"), requested)
+
+    def test_reader_token_goes_away_with_its_key_and_is_never_the_main_one(self):
+        def payload(reader):
+            found = {
+                "SOLO_MCP_REMOTE_TOKEN": "unit-test-main",
+                "SOLO_MCP_REMOTE_READER_TOKEN": reader,
+            }
+            with patch.object(
+                manage, "resolve", side_effect=lambda name, *_: found.get(name)
+            ):
+                return manage.worker_secrets()["MCP_READER_TOKEN_SHA256"]
+
+        self.assertRegex(payload("unit-test-reader"), r"^[a-f0-9]{64}$")
+        self.assertEqual(payload(None), "no-read-only-client-is-configured")
+        with self.assertRaisesRegex(RuntimeError, "reader_token_is_the_main_token"):
+            payload("unit-test-main")
 
     def test_identity_client_key_is_forwarded_from_mcp_hub_folder(self):
         def secret(name, path, required=False):
@@ -118,7 +135,12 @@ class ConfigurationTests(unittest.TestCase):
             payload["IDENTITY_CLIENT_PRIVATE_KEY_PEM"], "unit-test-private-key-pem"
         )
         self.assertEqual(
-            set(payload), {"MCP_TOKEN_SHA256", "IDENTITY_CLIENT_PRIVATE_KEY_PEM"}
+            set(payload),
+            {
+                "MCP_TOKEN_SHA256",
+                "MCP_READER_TOKEN_SHA256",
+                "IDENTITY_CLIENT_PRIVATE_KEY_PEM",
+            },
         )
 
     def test_knowledge_reader_key_and_subject_are_forwarded(self):
@@ -139,7 +161,7 @@ class ConfigurationTests(unittest.TestCase):
             patch.object(manage, "knowledge_enabled", return_value=False),
         ):
             off = manage.worker_secrets()
-        self.assertEqual(set(off), {"MCP_TOKEN_SHA256"})
+        self.assertEqual(set(off), {"MCP_TOKEN_SHA256", "MCP_READER_TOKEN_SHA256"})
         self.assertNotIn(("KNOWLEDGE_READER_PRIVATE_KEY_PEM", "/mcp-hub"), requested)
         with (
             patch.object(manage, "resolve", side_effect=secret),
@@ -184,10 +206,13 @@ class ConfigurationTests(unittest.TestCase):
                 manage.deploy()
         bulk = json.loads(runs[1][1])
         self.assertNotIn("EMPIRE_OWNER_MCP_TOKEN", bulk)
-        self.assertEqual(set(bulk), {"MCP_TOKEN_SHA256"})
+        self.assertEqual(set(bulk), {"MCP_TOKEN_SHA256", "MCP_READER_TOKEN_SHA256"})
         printed = out.getvalue()
         self.assertNotIn("unit-test", printed)
-        self.assertEqual(json.loads(printed)["secret_names"], ["MCP_TOKEN_SHA256"])
+        self.assertEqual(
+            json.loads(printed)["secret_names"],
+            ["MCP_READER_TOKEN_SHA256", "MCP_TOKEN_SHA256"],
+        )
         # Knowledge tools are off here (no origin): the reader key bindings are deleted, after the upload.
         self.assertEqual(
             [args[-3:] for args, _ in runs[2:]],

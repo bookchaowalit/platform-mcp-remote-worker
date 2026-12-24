@@ -49,7 +49,7 @@ flowchart LR
 | `/mcp` edge | S/T: browser CSRF, host spoofing | Host must equal `PUBLIC_ORIGIN`, `Origin` must be in `ALLOWED_ORIGINS` (empty by default) | — |
 | `/mcp` edge | D: large or slow bodies | 64 KiB streamed limit (`boundedText`), JSON only | No request rate limiting (Cloudflare plan limits only) |
 | `call_cell` | E: open proxy / SSRF | `CELL_HOSTS` + exact gateway route, HTTPS only, no IP/localhost, `cellPath` blocks `..`, `%`, `//`, query; `redirect: manual` | — |
-| `call_cell` | T: unwanted writes | No DELETE; `MCP_READONLY`; payment read-only scopes; `destructiveHint: true` | Writes allowed by default (PRODUCT.md risk) |
+| `call_cell` | T: unwanted writes | No DELETE; `MCP_READONLY`; read-only bearer `MCP_READER_TOKEN_SHA256`; payment read-only scopes; `destructiveHint: true` | Writes allowed by default (PRODUCT.md risk) |
 | `call_cell` / `describe_cell` | I: secret leakage in output | `redact` keys and values, `scrub` before clipping, `dropSecretPrefix`, fetch errors not forwarded | — |
 | Worker secrets | I: leaked via deploy logs | `fixed_command` hides stdout/stderr; secrets via stdin; client token stored only as hash | — |
 | Platform token | E: excess scope | Owner scopes only; no `jobs:work`, `quotas:*`, `audit:write`; assertion lifetime 60 s, `jti` | Key is long-lived RSA secret (PKCS#8 or PKCS#1); rotation of `mcp-hub` key not described in repo |
