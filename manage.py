@@ -390,7 +390,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.action == "status":
-            result: dict[str, object] = {"origin": public_origin(), "cloudflare": "reachable"}
+            result: dict[str, object] = {
+                "origin": public_origin(),
+                "cloudflare": "reachable",
+            }
             try:
                 plans = cf_request("/subscriptions")
                 result["rate_plans"] = [p.get("rate_plan", {}).get("id") for p in plans]
