@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test tests/*.test.ts tests/integration/*.test.ts",
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",
     "deploy": "python3 manage.py deploy",
