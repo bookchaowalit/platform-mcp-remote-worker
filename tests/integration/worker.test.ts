@@ -1,11 +1,11 @@
-// The bundled handler in Miniflare (real Workers runtime), driven by the official MCP client, with every upstream
+// The built Worker in Miniflare (real Workers runtime), driven by the official MCP client, with every upstream
 // answered here. Nothing leaves the machine.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -26,30 +26,35 @@ const goals: unknown[] = [];
 
 before(async () => {
   out = mkdtempSync(join(tmpdir(), 'mcp-bundle-'));
-  // A small entry around the real handler, for two reasons. The Workers runtime refuses to start a main module that
-  // also exports plain values, which src/worker.ts does for its unit tests; and a local runtime puts its loopback
-  // address in Host, where Cloudflare puts the public host.
-  const entry = join(out, 'entry.ts');
-  writeFileSync(entry, [
-    `import worker from ${JSON.stringify(resolve('src/worker.ts'))};`,
-    'export default {',
-    '  fetch(request: Request, env: unknown, ctx: unknown) {',
-    '    const headers = new Headers(request.headers);',
-    "    headers.set('host', new URL(request.url).host);",
-    '    return (worker as any).fetch(new Request(request, { headers }), env, ctx);',
-    '  },',
-    '};',
-  ].join('\n'));
   // --dry-run only bundles; nothing is uploaded and no credential is read.
-  execFileSync('npx', ['wrangler', 'deploy', entry, '--config', resolve('wrangler.toml'), '--dry-run', '--outdir', out], {
+  // It builds the entry wrangler.toml names, as a deploy would.
+  execFileSync('npx', ['wrangler', 'deploy', '--dry-run', '--outdir', out], {
     stdio: 'pipe',
     env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
   });
-  mf = new Miniflare(convertV4MiniflareOptions({
+  // wrangler.toml says 2026-10-04; the runtime locked here (wrangler 4.131.1) knows dates up to 2026-09-18.
+  const compatibilityDate = '2026-09-18';
+  // A local runtime puts its loopback address in Host, where Cloudflare puts the public host: a second worker in
+  // front sets it. The built bundle runs as its own main module, so the runtime refuses it if it exports more
+  // than handlers.
+  const front = {
+    name: 'front',
     modules: true,
-    script: readFileSync(join(out, 'entry.js'), 'utf8'),
-    // wrangler.toml says 2026-10-04; the runtime locked here (wrangler 4.131.1) knows dates up to 2026-09-18.
-    compatibilityDate: '2026-09-18',
+    compatibilityDate,
+    serviceBindings: { BUILT: 'built' },
+    script: `export default {
+      fetch(request, env) {
+        const headers = new Headers(request.headers);
+        headers.set('host', new URL(request.url).host);
+        return env.BUILT.fetch(new Request(request, { headers, redirect: 'manual' }));
+      },
+    };`,
+  };
+  const built = {
+    name: 'built',
+    modules: true,
+    script: readFileSync(join(out, 'index.js'), 'utf8'),
+    compatibilityDate,
     compatibilityFlags: ['nodejs_compat'],
     bindings: {
       MCP_TOKEN_SHA256: sha256(full),
@@ -58,7 +63,7 @@ before(async () => {
       CELLS: JSON.stringify({ goals: CELL }),
       EMPIRE_OWNER_MCP_TOKEN: owner,
     },
-    outboundService: async (request) => {
+    outboundService: async (request: import('miniflare').Request) => {
       seen.push({ method: request.method, url: request.url, headers: Object.fromEntries(request.headers) });
       const { pathname } = new URL(request.url);
       if (pathname.endsWith('/moved')) return new Answer(null, { status: 302, headers: { location: 'https://elsewhere.example.com/' } });
@@ -67,7 +72,8 @@ before(async () => {
       if (request.method === 'POST') goals.push(await request.json());
       return Answer.json({ items: goals }, { status: request.method === 'POST' ? 201 : 200 });
     },
-  }));
+  };
+  mf = new Miniflare(convertV4MiniflareOptions({ workers: [front, built] }));
   await mf.ready;
 });
 
@@ -101,7 +107,7 @@ async function tool(client: Client, name: string, args: Record<string, unknown> 
   return result.structuredContent as Record<string, any>;
 }
 
-test('the bundled handler answers health and refuses a caller without the bearer', async () => {
+test('the built Worker answers health and refuses a caller without the bearer', async () => {
   const health = await send(`${ORIGIN}/healthz`);
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { status: 'ok' });

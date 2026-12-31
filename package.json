@@ -22,7 +22,7 @@
     "ip-address": "10.7.4",
     "hono": "4.13.26",
     "@hono/node-server": "2.1.6",
-    "ws": "8.23.1"
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@types/node": "26.6.1",

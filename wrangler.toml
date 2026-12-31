@@ -1,5 +1,5 @@
 name = "solo-empire-mcp-remote"
-main = "src/worker.ts"
+main = "src/index.ts"
 compatibility_date = "2026-10-04"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
