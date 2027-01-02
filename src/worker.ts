@@ -186,7 +186,7 @@ export const CELL_HOSTS: readonly string[] = [
 // for that service's owner scopes only. Machine scopes (jobs:work, quotas:reserve/settle) stay
 // with their workers, audit:write with posture-monitor (agents cannot forge audit events), and
 // quota policy (quotas:write) with the owner. Identity allows at most 32 scopes per client.
-export const IDENTITY_ORIGIN = 'https://identity-api-production-fad1.up.railway.app';
+export const IDENTITY_ORIGIN = 'https://identity.bookchaowalit.com';
 export const PLATFORM_CELLS: Readonly<Record<string, { audience: string; scopes: readonly string[] }>> = {
   'platform-commerce': { audience: 'commerce-api', scopes: ['catalog:read', 'catalog:write', 'cart:read', 'cart:write', 'orders:read', 'orders:write', 'promotions:read', 'promotions:write'] },
   'platform-communication': { audience: 'communication-api', scopes: ['messages:read', 'messages:write', 'opt-outs:write'] },
